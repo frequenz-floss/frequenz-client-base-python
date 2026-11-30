@@ -5,12 +5,16 @@
 
 import asyncio
 import logging
+import time
+import weakref
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import AsyncIterable, Generic, Literal, TypeAlias, TypeVar, overload
 
 import grpc.aio
+from typing_extensions import override
 
 from frequenz import channels
 
@@ -76,6 +80,210 @@ class StreamFatalError:
 
 StreamEvent: TypeAlias = StreamStarted | StreamRetrying | StreamFatalError
 """Type alias for the events that can be sent over the stream."""
+
+_MessageT = TypeVar("_MessageT")
+"""The type of the messages in a buffer."""
+
+
+# pylint: disable-next=too-many-instance-attributes
+class _MessageBuffer(Generic[_MessageT]):
+    """A bounded queue for one kind of message, with overflow logging.
+
+    When the buffer starts dropping messages, it logs a warning. It then counts the
+    drops and reports them in one info message, after which the next drop logs a new
+    warning. The report is logged when a message is queued without a drop at least
+    `recovery_period` seconds after the last drop, so it can come later than the
+    period. The receiver also asks for it when the stream ends or the receiver is
+    closed.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        label: str,
+        kind: str,
+        maxsize: int,
+        warn_on_overflow: bool,
+        recovery_period: float,
+    ) -> None:
+        self._label = label
+        self._kind = kind
+        self._warn_on_overflow = warn_on_overflow
+        self._recovery_period = recovery_period
+        self._queue: deque[tuple[int, _MessageT]] = deque(maxlen=maxsize)
+        self._dropped = 0
+        self._first_drop = 0.0
+        self._last_drop = 0.0
+
+    def __bool__(self) -> bool:
+        return bool(self._queue)
+
+    @property
+    def first_sequence(self) -> int:
+        """Return the sequence number at the head of the nonempty buffer."""
+        return self._queue[0][0]
+
+    def append(self, sequence: int, message: _MessageT) -> None:
+        """Queue a message, dropping the oldest one if the buffer is full."""
+        if self._warn_on_overflow:
+            if len(self._queue) == self._queue.maxlen:
+                self._last_drop = time.monotonic()
+                if self._dropped == 0:
+                    self._first_drop = self._last_drop
+                    _logger.warning(
+                        "Stream receiver [%s] is full. Oldest %s are being dropped.",
+                        self._label,
+                        self._kind,
+                    )
+                self._dropped += 1
+            elif (
+                self._dropped
+                and time.monotonic() - self._last_drop >= self._recovery_period
+            ):
+                self.report_drops(recovered=True)
+        self._queue.append((sequence, message))
+
+    def report_drops(self, *, recovered: bool = False) -> None:
+        """Log the messages dropped since the last warning, if any.
+
+        Args:
+            recovered: Whether no message was dropped for the recovery period.
+        """
+        if not self._dropped:
+            return
+        _logger.info(
+            "Stream receiver [%s] %s %d %s over %.1f seconds. "
+            "The last one was dropped %.1f seconds ago.",
+            self._label,
+            "recovered after dropping" if recovered else "dropped",
+            self._dropped,
+            self._kind,
+            self._last_drop - self._first_drop,
+            time.monotonic() - self._last_drop,
+        )
+        self._dropped = 0
+
+    def pop(self) -> _MessageT:
+        """Remove and return the oldest message."""
+        return self._queue.popleft()[1]
+
+    def clear(self) -> None:
+        """Discard all queued messages."""
+        self._queue.clear()
+
+
+# pylint: disable-next=too-many-instance-attributes
+class _MixedReceiver(channels.Receiver[StreamEvent | OutputT]):
+    """A receiver of data and stream events, in the order they were sent.
+
+    Data and events have separate buffers, so only messages of the same kind can
+    displace each other. The oldest message across both buffers is consumed first.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        name: str,
+        maxsize: int,
+        warn_on_overflow: bool,
+        recovery_period: float,
+        stream_closed: bool,
+        on_close: Callable[["_MixedReceiver[OutputT]"], None],
+    ) -> None:
+        self._name = name
+        label = str(self)
+        self._data = _MessageBuffer[OutputT](
+            label=label,
+            kind="data messages",
+            maxsize=maxsize,
+            warn_on_overflow=warn_on_overflow,
+            recovery_period=recovery_period,
+        )
+        self._events = _MessageBuffer[StreamEvent](
+            label=label,
+            kind="events",
+            maxsize=maxsize,
+            warn_on_overflow=warn_on_overflow,
+            recovery_period=recovery_period,
+        )
+        self._next_sequence = 0
+        self._stream_closed = stream_closed
+        self._closed = False
+        self._on_close = on_close
+        self._wakeup = asyncio.Event()
+
+    def enqueue_data(self, message: OutputT) -> None:
+        """Queue a data message."""
+        self._enqueue(self._data, message)
+
+    def enqueue_event(self, event: StreamEvent) -> None:
+        """Queue a stream event."""
+        self._enqueue(self._events, event)
+
+    def _enqueue(self, buffer: _MessageBuffer[_MessageT], message: _MessageT) -> None:
+        buffer.append(self._next_sequence, message)
+        self._next_sequence += 1
+        self._wakeup.set()
+
+    def mark_stream_closed(self) -> None:
+        """Stop the receiver once its queued messages are consumed."""
+        self._stream_closed = True
+        self._data.report_drops()
+        self._events.report_drops()
+        self._wakeup.set()
+
+    @override
+    async def ready(self) -> bool:
+        """Wait for a message or for the receiver to stop.
+
+        Returns:
+            Whether the receiver has a message to consume.
+        """
+        while not self._data and not self._events:
+            if self._closed or self._stream_closed:
+                return False
+            self._wakeup.clear()
+            await self._wakeup.wait()
+        return True
+
+    @override
+    def consume(self) -> StreamEvent | OutputT:
+        """Return the oldest queued message once the receiver is ready.
+
+        Returns:
+            The next message in send order.
+
+        Raises:
+            channels.ReceiverStoppedError: If the receiver was closed, or if the stream ended
+                and there are no queued messages left.
+        """
+        if self._closed or (
+            self._stream_closed and not self._data and not self._events
+        ):
+            raise channels.ReceiverStoppedError(self)
+        assert self._data or self._events, "Call ready() before consume()"
+        if self._events and (
+            not self._data or self._events.first_sequence < self._data.first_sequence
+        ):
+            return self._events.pop()
+        return self._data.pop()
+
+    @override
+    def close(self) -> None:
+        """Close the receiver and discard its queued messages."""
+        if self._closed:
+            return
+        self._closed = True
+        self._on_close(self)
+        self._data.report_drops()
+        self._events.report_drops()
+        self._data.clear()
+        self._events.clear()
+        self._wakeup.set()
+
+    def __str__(self) -> str:
+        """Return a label that identifies this receiver in logs."""
+        return f"{self._name}:{type(self).__name__}:{id(self):_}"
 
 
 # pylint: disable-next=too-many-instance-attributes
@@ -206,9 +414,9 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
             name=f"GrpcStreamBroadcaster-{stream_name}-Data"
         )
 
-        # Channel for stream events (StreamEvent), created on demand
-        self._event_channel: channels.Broadcast[StreamEvent] | None = None
-        self._event_sender: channels.Sender[StreamEvent] | None = None
+        self._mixed_receivers: weakref.WeakSet[_MixedReceiver[OutputT]] = (
+            weakref.WeakSet()
+        )
         self._task = asyncio.create_task(self._run())
 
     @overload
@@ -217,6 +425,7 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
         *,
         maxsize: int = 50,
         warn_on_overflow: bool = True,
+        overflow_recovery_period: timedelta = timedelta(minutes=5),
         include_events: Literal[False] = False,
     ) -> channels.Receiver[OutputT]: ...
 
@@ -226,6 +435,7 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
         *,
         maxsize: int = 50,
         warn_on_overflow: bool = True,
+        overflow_recovery_period: timedelta = timedelta(minutes=5),
         include_events: bool,
     ) -> channels.Receiver[StreamEvent | OutputT]: ...
 
@@ -234,44 +444,59 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
         *,
         maxsize: int = 50,
         warn_on_overflow: bool = True,
+        overflow_recovery_period: timedelta = timedelta(minutes=5),
         include_events: bool = False,
     ) -> channels.Receiver[StreamEvent | OutputT]:
         """Create a new receiver for the stream.
 
         Args:
-            maxsize: The maximum number of messages to buffer in underlying receivers.
-            warn_on_overflow: Whether to log a warning when a receiver's
-                buffer is full and a message is dropped.
-            include_events: Whether to include stream events (e.g. StreamStarted,
-                StreamRetrying, StreamFatalError) in the receiver. If `False` (default),
-                only transformed data messages will be received.
+            maxsize: The maximum number of messages to buffer. Must be at least 1.
+                With `include_events=True`, this limit applies to data and events
+                separately.
+            warn_on_overflow: Whether to log when a full buffer drops messages.
+                With `include_events=True`, each buffer logs a warning when it starts
+                dropping messages, and later one info message with the number of
+                messages dropped since then. The next drop after that info message
+                logs a new warning. With `include_events=False`, the receiver comes
+                from a [`frequenz.channels.Broadcast`][] channel, which logs a warning
+                for every dropped message.
+            overflow_recovery_period: How long a buffer must go without dropping
+                messages before it logs that it recovered. The period is checked
+                only when a message of the same kind is queued, so the info message
+                can come later than that. The dropped messages are also reported
+                when the stream ends or the receiver is closed. Each info message
+                says how many messages were dropped, over how long, and how long ago
+                the last one was dropped. Ignored with `include_events=False`,
+                because data-only receivers keep the per-message warning of
+                [`frequenz.channels.Broadcast`][].
+            include_events: Whether to include stream events. If `False` (default),
+                the receiver yields only transformed data messages.
 
         Returns:
-            A new receiver. If `include_events` is True, the receiver will yield
-            both `OutputT` and `StreamEvent` types. Otherwise, only `OutputT`.
+            A new receiver. With `include_events=True`, it yields data and events in
+            the order they were sent.
+
+        Raises:
+            ValueError: If `maxsize` is less than 1.
         """
+        if maxsize < 1:
+            raise ValueError(f"maxsize must be at least 1, got {maxsize}")
+
         if not include_events:
             return self._data_channel.new_receiver(
                 limit=maxsize, warn_on_overflow=warn_on_overflow
             )
 
-        if self._event_channel is None:
-            _logger.debug(
-                "%s: First request for events, creating event channel.",
-                self._stream_name,
-            )
-            self._event_channel = channels.Broadcast[StreamEvent](
-                name=f"GrpcStreamBroadcaster-{self._stream_name}-Events"
-            )
-            self._event_sender = self._event_channel.new_sender()
-
-        data_rx = self._data_channel.new_receiver(
-            limit=maxsize, warn_on_overflow=warn_on_overflow
+        receiver = _MixedReceiver[OutputT](
+            name=f"GrpcStreamBroadcaster-{self._stream_name}",
+            maxsize=maxsize,
+            warn_on_overflow=warn_on_overflow,
+            recovery_period=overflow_recovery_period.total_seconds(),
+            stream_closed=self._data_channel.is_closed,
+            on_close=self._mixed_receivers.discard,
         )
-        event_rx = self._event_channel.new_receiver(
-            limit=maxsize, warn_on_overflow=warn_on_overflow
-        )
-        return channels.merge(data_rx, event_rx)
+        self._mixed_receivers.add(receiver)
+        return receiver
 
     @property
     def is_running(self) -> bool:
@@ -292,9 +517,25 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
             await self._task
         except asyncio.CancelledError:
             pass
+        await self._close()
+
+    def _send_data(self, message: OutputT) -> None:
+        """Send a data message to the receivers that include events."""
+        # This loop is in its own method so no receiver stays referenced from
+        # `_run()` while it waits for the next message.
+        for receiver in self._mixed_receivers:
+            receiver.enqueue_data(message)
+
+    def _send_event(self, event: StreamEvent) -> None:
+        """Send an event to the receivers that include events."""
+        for receiver in self._mixed_receivers:
+            receiver.enqueue_event(event)
+
+    async def _close(self) -> None:
+        """Close the data channel and let mixed receivers drain their buffers."""
         await self._data_channel.aclose()
-        if self._event_channel is not None:
-            await self._event_channel.aclose()
+        for receiver in self._mixed_receivers:
+            receiver.mark_stream_closed()
 
     async def _run(self) -> None:
         """Run the streaming helper."""
@@ -306,8 +547,7 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
             try:
                 call = self._stream_method()
 
-                if self._event_sender:
-                    await self._event_sender.send(StreamStarted())
+                self._send_event(StreamStarted())
 
                 async for msg in call:
                     try:
@@ -320,6 +560,7 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
                         )
                         continue
 
+                    self._send_data(transformed)
                     await data_sender.send(transformed)
 
             except grpc.aio.AioRpcError as err:
@@ -329,13 +570,12 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
                 _logger.info(
                     "%s: connection closed, stream exhausted", self._stream_name
                 )
-                await self._data_channel.aclose()
-                if self._event_channel is not None:
-                    await self._event_channel.aclose()
+                await self._close()
                 break
 
             interval = self._retry_strategy.next_interval()
             error_str = _format_error(error) if error else "Stream exhausted"
+            delay: timedelta | None = None
             if interval is None:
                 _logger.error(
                     "%s: connection ended, retry limit exceeded (%s), giving up. %s.",
@@ -343,11 +583,21 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
                     self._retry_strategy.get_progress(),
                     error_str,
                 )
-                if error is not None and self._event_sender:
-                    await self._event_sender.send(StreamFatalError(error))
-                await self._data_channel.aclose()
-                if self._event_channel is not None:
-                    await self._event_channel.aclose()
+            else:
+                try:
+                    delay = timedelta(seconds=interval)
+                except (OverflowError, ValueError):
+                    _logger.error(
+                        "%s: connection ended, the retry strategy returned an invalid "
+                        "interval (%r), giving up. %s.",
+                        self._stream_name,
+                        interval,
+                        error_str,
+                    )
+            if interval is None or delay is None:
+                if error is not None:
+                    self._send_event(StreamFatalError(error))
+                await self._close()
                 break
             _logger.warning(
                 "%s: connection ended, retrying %s in %0.3f seconds. %s.",
@@ -357,8 +607,5 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
                 error_str,
             )
 
-            if self._event_sender:
-                await self._event_sender.send(
-                    StreamRetrying(timedelta(seconds=interval), error)
-                )
+            self._send_event(StreamRetrying(delay, error))
             await asyncio.sleep(interval)
