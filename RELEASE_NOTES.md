@@ -2,8 +2,16 @@
 
 ## Summary
 
-This release makes stream error logs easier to read by keeping each error on a single line.
+<!-- Here goes a general summary of what this release is about -->
+
+## Upgrading
+
+<!-- Here goes notes on how to upgrade from previous versions, including deprecations and what they should be replaced with -->
+
+## New Features
+
+<!-- Here goes the main new features and examples or instructions on how to use them -->
 
 ## Bug Fixes
 
-- `GrpcStreamBroadcaster` now logs stream errors on a single line, leaving out the debug string when it only repeats the code and details.
+<!-- Here goes notable bug fixes that are worth a special mention or explanation -->
