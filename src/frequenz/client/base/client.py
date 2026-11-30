@@ -288,8 +288,16 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         """Disconnect from the server.
 
         If the client is not connected, this method does nothing.
+
+        Override this method to release resources on explicit disconnect and on
+        `async with` exit. Make sure it is safe to call the override more than
+        once.
         """
-        await self.__aexit__(None, None, None)
+        if self._channel is None:
+            return
+        await self._channel.close(grace=None)
+        self._channel = None
+        self._stub = None
 
     async def __aenter__(self) -> Self:
         """Enter a context manager."""
@@ -303,12 +311,8 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         _exc_tb: Any | None,
     ) -> bool | None:
         """Exit a context manager."""
-        if self._channel is None:
-            return None
-        result = await self._channel.__aexit__(_exc_type, _exc_val, _exc_tb)
-        self._channel = None
-        self._stub = None
-        return result
+        await self.disconnect()
+        return None
 
 
 StubOutT = TypeVar("StubOutT")
