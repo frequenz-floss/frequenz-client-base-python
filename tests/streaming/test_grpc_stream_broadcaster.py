@@ -4,8 +4,12 @@
 """Tests for GrpcStreamBroadcaster class."""
 
 import asyncio
+import gc
 import logging
-from collections.abc import AsyncIterator
+import math
+import re
+import weakref
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from datetime import timedelta
 from unittest import mock
@@ -13,7 +17,7 @@ from unittest import mock
 import grpc
 import grpc.aio
 import pytest
-from frequenz.channels import Receiver
+from frequenz.channels import Receiver, ReceiverStoppedError
 
 from frequenz.client.base import retry, streaming
 from frequenz.client.base.streaming import (
@@ -22,6 +26,7 @@ from frequenz.client.base.streaming import (
     StreamRetrying,
     StreamStarted,
     _format_error,
+    _MessageBuffer,
 )
 
 
@@ -477,3 +482,541 @@ async def test_messages_on_retry(
         ]
     else:
         assert events == []
+
+
+def _burst(
+    go: asyncio.Event, num_data: int, error: Exception | None = None
+) -> Callable[[], AsyncIterator[int]]:
+    """Return a stream that yields a burst without suspending, then ends."""
+
+    async def stream() -> AsyncIterator[int]:
+        await go.wait()
+        for i in range(num_data):
+            yield i
+        if error is not None:
+            raise error
+
+    return stream
+
+
+async def _finished(helper: streaming.GrpcStreamBroadcaster[int, str]) -> None:
+    """Wait for the broadcaster to finish without reading from any receiver."""
+    async with asyncio.timeout(1):
+        while helper.is_running:
+            await asyncio.sleep(0)
+
+
+async def _drain(rx: Receiver[StreamEvent | str]) -> list[StreamEvent | str]:
+    """Read all messages until the receiver stops."""
+    async with asyncio.timeout(1):
+        return [msg async for msg in rx]
+
+
+async def test_terminal_error_after_queued_data() -> None:
+    """A fatal error follows all the data sent before it."""
+    error = make_error()
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test",
+        stream_method=_burst(go, 4, error),
+        transform=_transformer,
+        retry_strategy=retry.LinearBackoff(limit=0),
+    )
+    rx = helper.new_receiver(include_events=True)
+    go.set()
+    await _finished(helper)
+
+    assert await _drain(rx) == [
+        StreamStarted(),
+        *map(_transformer, range(4)),
+        StreamFatalError(error),
+    ]
+
+
+async def test_order_across_retries() -> None:
+    """Data and events are received in send order across retries."""
+    error = make_error()
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test",
+        stream_method=_burst(go, 2, error),
+        transform=_transformer,
+        retry_strategy=retry.LinearBackoff(limit=1, interval=0.0, jitter=0.0),
+    )
+    rx = helper.new_receiver(include_events=True)
+    go.set()
+    await _finished(helper)
+
+    assert await _drain(rx) == [
+        StreamStarted(),
+        _transformer(0),
+        _transformer(1),
+        StreamRetrying(timedelta(0), error),
+        StreamStarted(),
+        _transformer(0),
+        _transformer(1),
+        StreamFatalError(error),
+    ]
+
+
+async def test_data_overflow_keeps_events(caplog: pytest.LogCaptureFixture) -> None:
+    """Data over the limit drops only data and logs each overflow episode once."""
+    caplog.set_level(logging.INFO, logger="frequenz.client.base.streaming")
+    error = make_error()
+    first_sent = asyncio.Event()
+    send_second = asyncio.Event()
+
+    async def stream() -> AsyncIterator[int]:
+        for i in range(8):
+            yield i
+        first_sent.set()
+        await send_second.wait()
+        for i in range(8, 12):
+            yield i
+        raise error
+
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test",
+        stream_method=stream,
+        transform=_transformer,
+        retry_strategy=retry.LinearBackoff(limit=0),
+    )
+    rx = helper.new_receiver(
+        include_events=True, maxsize=3, overflow_recovery_period=timedelta(0)
+    )
+    quiet = helper.new_receiver(include_events=True, maxsize=3, warn_on_overflow=False)
+    data = helper.new_receiver(maxsize=3, warn_on_overflow=False)
+    prefix = re.escape(f"Stream receiver [{rx}] ")
+    warning = (
+        logging.WARNING,
+        prefix + re.escape("is full. Oldest data messages are being dropped."),
+    )
+
+    def report(dropped: int, *, recovered: bool) -> tuple[int, str]:
+        action = "recovered after dropping" if recovered else "dropped"
+        return (
+            logging.INFO,
+            prefix + f"{action} {dropped} data messages over \\d+\\.\\d seconds\\. "
+            r"The last one was dropped \d+\.\d seconds ago\.",
+        )
+
+    def assert_overflow_logs(*expected: tuple[int, str]) -> None:
+        logs = _overflow_logs(caplog)
+        assert len(logs) == len(expected), logs
+        for (level, message), (expected_level, pattern) in zip(logs, expected):
+            assert level == expected_level
+            assert re.fullmatch(pattern, message), message
+
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        await first_sent.wait()
+        assert_overflow_logs(warning)
+        for receiver in (rx, quiet):
+            assert await receiver.receive() == StreamStarted()
+            assert [await receiver.receive() for _ in range(3)] == list(
+                map(_transformer, range(5, 8))
+            )
+        assert [await data.receive() for _ in range(3)] == list(
+            map(_transformer, range(5, 8))
+        )
+        # Emptying the buffer is not a recovery, only time without drops is.
+        assert_overflow_logs(warning)
+        send_second.set()
+        await _finished(helper)
+        # The first message of the second burst is queued without a drop after the
+        # (zero) recovery period, and the last one starts a new overflow, which is
+        # reported when the stream ends.
+        assert_overflow_logs(
+            warning,
+            report(5, recovered=True),
+            warning,
+            report(1, recovered=False),
+        )
+
+    expected = [*map(_transformer, range(9, 12)), StreamFatalError(error)]
+    assert await _drain(rx) == expected
+    assert await _drain(quiet) == expected
+    assert await _drain(data) == list(map(_transformer, range(9, 12)))
+
+
+def test_overflow_recovery_period(caplog: pytest.LogCaptureFixture) -> None:
+    """Recovery is logged only after the period passes without drops."""
+    caplog.set_level(logging.INFO, logger="frequenz.client.base.streaming")
+    buffer = _MessageBuffer[int](
+        label="rx",
+        kind="data messages",
+        maxsize=1,
+        warn_on_overflow=True,
+        recovery_period=300.0,
+    )
+
+    with mock.patch.object(streaming, "time") as fake_time:
+
+        def send_at(now: float, count: int = 1) -> None:
+            fake_time.monotonic.return_value = now
+            for i in range(count):
+                buffer.append(i, i)
+
+        send_at(10.0, 3)  # The first one fits, two are dropped.
+        buffer.pop()
+        send_at(309.0)  # No drop, but too early to recover.
+        send_at(320.0)  # Dropped, same overflow episode.
+        buffer.pop()
+        send_at(619.0)  # No drop, still too early.
+        buffer.pop()
+        send_at(700.5)  # No drop, 380.5 seconds after the last drop.
+        buffer.pop()
+        send_at(800.0)  # Already reported.
+        buffer.report_drops()  # Nothing left to report.
+
+    assert caplog.record_tuples == [
+        (
+            "frequenz.client.base.streaming",
+            logging.WARNING,
+            "Stream receiver [rx] is full. Oldest data messages are being dropped.",
+        ),
+        (
+            "frequenz.client.base.streaming",
+            logging.INFO,
+            "Stream receiver [rx] recovered after dropping 3 data messages over "
+            "310.0 seconds. The last one was dropped 380.5 seconds ago.",
+        ),
+    ]
+
+
+async def test_event_overflow_keeps_data() -> None:
+    """Events over the limit drop only events, without reordering the data."""
+    error = make_error()
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test",
+        stream_method=_burst(go, 1, error),
+        transform=_transformer,
+        retry_strategy=retry.LinearBackoff(limit=2, interval=0.0, jitter=0.0),
+    )
+    rx = helper.new_receiver(include_events=True, maxsize=3)
+    go.set()
+    await _finished(helper)
+
+    # Only the last three events are kept.
+    assert await _drain(rx) == [
+        _transformer(0),
+        _transformer(0),
+        StreamRetrying(timedelta(0), error),
+        StreamStarted(),
+        _transformer(0),
+        StreamFatalError(error),
+    ]
+
+
+async def test_independent_receivers() -> None:
+    """A slow receiver drops only its own messages without changing their order."""
+    error = make_error()
+    step = asyncio.Event()
+
+    async def stream() -> AsyncIterator[int]:
+        for i in range(4):
+            await step.wait()
+            step.clear()
+            yield i
+        await step.wait()
+        raise error
+
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test",
+        stream_method=stream,
+        transform=_transformer,
+        retry_strategy=retry.LinearBackoff(limit=0),
+    )
+    fast = helper.new_receiver(include_events=True, maxsize=2)
+    slow = helper.new_receiver(include_events=True, maxsize=2)
+
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        assert await fast.receive() == StreamStarted()
+        for i in range(4):
+            step.set()
+            assert await fast.receive() == _transformer(i)
+        step.set()
+        assert await _drain(fast) == [StreamFatalError(error)]
+
+    assert await _drain(slow) == [
+        StreamStarted(),
+        _transformer(2),
+        _transformer(3),
+        StreamFatalError(error),
+    ]
+
+
+async def test_late_receiver() -> None:
+    """Late receivers get only messages sent after their creation."""
+    first_sent = asyncio.Event()
+    send_second = asyncio.Event()
+
+    async def stream() -> AsyncIterator[int]:
+        yield 0
+        first_sent.set()
+        await send_second.wait()
+        yield 1
+
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=stream, transform=_transformer
+    )
+    early = helper.new_receiver(include_events=True)
+
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        await first_sent.wait()
+        late = helper.new_receiver(include_events=True)
+        send_second.set()
+        await _finished(helper)
+
+    assert await _drain(early) == [StreamStarted(), _transformer(0), _transformer(1)]
+    assert await _drain(late) == [_transformer(1)]
+
+
+async def test_first_receiver_after_stream_ended() -> None:
+    """Receivers created after the stream ends stop immediately."""
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=_burst(go, 1), transform=_transformer
+    )
+    go.set()
+    await _finished(helper)
+
+    assert await _drain(helper.new_receiver(include_events=True)) == []
+    assert await _drain(helper.new_receiver()) == []
+
+
+async def test_stop_keeps_queued_messages() -> None:
+    """Stopping the stream wakes pending readers and preserves queued messages."""
+    never = asyncio.Event()
+
+    async def stream() -> AsyncIterator[int]:
+        yield 0
+        yield 1
+        await never.wait()
+
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=stream, transform=_transformer
+    )
+    rx = helper.new_receiver(include_events=True)
+    waiting_rx = helper.new_receiver(include_events=True)
+    expected = [StreamStarted(), _transformer(0), _transformer(1)]
+
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        assert [await waiting_rx.receive() for _ in expected] == expected
+        waiter = asyncio.create_task(_drain(waiting_rx))
+        await asyncio.sleep(0)
+        await helper.stop()
+        assert await waiter == []
+
+    assert await _drain(rx) == expected
+    with pytest.raises(ReceiverStoppedError):
+        await rx.receive()
+
+
+async def test_cancelled_receive_loses_nothing() -> None:
+    """Cancelling a pending receive doesn't lose or reorder messages."""
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=_burst(go, 2), transform=_transformer
+    )
+    rx = helper.new_receiver(include_events=True)
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        assert await rx.receive() == StreamStarted()
+        pending = asyncio.create_task(rx.receive())
+        await asyncio.sleep(0)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        go.set()
+        await _finished(helper)
+
+    assert await _drain(rx) == [_transformer(0), _transformer(1)]
+
+
+async def test_close_receiver() -> None:
+    """Closing a receiver wakes its reader and discards queued messages."""
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=_burst(go, 2), transform=_transformer
+    )
+    rx = helper.new_receiver(include_events=True)
+    queued = helper.new_receiver(include_events=True)
+    other = helper.new_receiver(include_events=True)
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        assert await rx.receive() == StreamStarted()
+        queued.close()
+        pending = asyncio.create_task(rx.receive())
+        await asyncio.sleep(0)
+        rx.close()
+        with pytest.raises(ReceiverStoppedError):
+            await pending
+        go.set()
+        await _finished(helper)
+
+    assert await _drain(rx) == []
+    assert await _drain(queued) == []
+    assert await _drain(other) == [StreamStarted(), _transformer(0), _transformer(1)]
+
+
+def _overflow_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """Return the level and text of the overflow logs of mixed receivers."""
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.getMessage().startswith("Stream receiver [")
+    ]
+
+
+@pytest.mark.parametrize("include_events", [True, False])
+@pytest.mark.parametrize("maxsize", [0, -1])
+async def test_new_receiver_rejects_invalid_maxsize(
+    maxsize: int, include_events: bool
+) -> None:
+    """A buffer must hold at least one message."""
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=_burst(go, 1), transform=_transformer
+    )
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(helper.stop)
+        with pytest.raises(ValueError, match="maxsize must be at least 1"):
+            helper.new_receiver(maxsize=maxsize, include_events=include_events)
+        assert helper.is_running
+
+
+async def test_close_reports_drops_at_once(caplog: pytest.LogCaptureFixture) -> None:
+    """Closing an overflowing receiver reports its drops while the stream runs."""
+    caplog.set_level(logging.INFO, logger="frequenz.client.base.streaming")
+    sent = asyncio.Event()
+    never = asyncio.Event()
+
+    async def stream() -> AsyncIterator[int]:
+        for i in range(3):
+            yield i
+        sent.set()
+        await never.wait()
+
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=stream, transform=_transformer
+    )
+    rx = helper.new_receiver(include_events=True, maxsize=1)
+    prefix = re.escape(f"Stream receiver [{rx}] ")
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        await sent.wait()
+        rx.close()
+        assert helper.is_running
+        logs = _overflow_logs(caplog)
+        assert [level for level, _ in logs] == [logging.WARNING, logging.INFO]
+        assert re.fullmatch(
+            prefix + r"dropped 2 data messages over \d+\.\d seconds\. "
+            r"The last one was dropped \d+\.\d seconds ago\.",
+            logs[1][1],
+        )
+
+
+async def test_closed_receiver_gets_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    """A closed receiver neither buffers nor logs messages sent afterwards."""
+    caplog.set_level(logging.INFO, logger="frequenz.client.base.streaming")
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=_burst(go, 5), transform=_transformer
+    )
+    rx = helper.new_receiver(include_events=True, maxsize=1)
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(helper.stop)
+        rx.close()
+        go.set()
+        await _finished(helper)
+
+    assert not _overflow_logs(caplog)
+    assert await _drain(rx) == []
+
+
+async def test_unreferenced_receiver_is_released(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The broadcaster doesn't keep an unreferenced receiver alive while it runs."""
+    caplog.set_level(logging.INFO, logger="frequenz.client.base.streaming")
+    more = asyncio.Event()
+    sent = asyncio.Event()
+    never = asyncio.Event()
+
+    async def stream() -> AsyncIterator[int]:
+        yield 0
+        await more.wait()
+        for i in range(1, 6):
+            yield i
+        sent.set()
+        await never.wait()
+
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=stream, transform=_transformer
+    )
+    rx = helper.new_receiver(include_events=True, maxsize=2)
+    async with AsyncExitStack() as stack, asyncio.timeout(1):
+        stack.push_async_callback(helper.stop)
+        assert await rx.receive() == StreamStarted()
+        assert await rx.receive() == _transformer(0)
+        ref = weakref.ref(rx)
+        del rx
+        gc.collect()
+        assert ref() is None
+        more.set()
+        await sent.wait()
+        assert helper.is_running
+
+    assert not _overflow_logs(caplog)
+
+
+class _FixedIntervalStrategy(retry.Strategy):
+    """A retry strategy that always returns the same interval."""
+
+    def __init__(self, interval: float) -> None:
+        self._interval = interval
+        self._limit = None
+        self._count = 0
+
+    def next_interval(self) -> float | None:
+        self._count += 1
+        return self._interval
+
+
+@pytest.mark.parametrize("include_events", [True, False])
+@pytest.mark.parametrize("interval", [math.inf, math.nan, 1e20])
+async def test_invalid_retry_interval_ends_stream(
+    interval: float, include_events: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An interval that can't be a timedelta ends the stream like a retry limit."""
+    caplog.set_level(logging.ERROR, logger="frequenz.client.base.streaming")
+    error = make_error()
+    go = asyncio.Event()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test",
+        stream_method=_burst(go, 1, error),
+        transform=_transformer,
+        retry_strategy=_FixedIntervalStrategy(interval),
+    )
+    rx = helper.new_receiver(include_events=include_events)
+    go.set()
+    await _finished(helper)
+
+    expected: list[StreamEvent | str] = [_transformer(0)]
+    if include_events:
+        expected = [StreamStarted(), *expected, StreamFatalError(error)]
+    assert await _drain(rx) == expected
+    assert caplog.record_tuples == [
+        (
+            "frequenz.client.base.streaming",
+            logging.ERROR,
+            "test: connection ended, the retry strategy returned an invalid "
+            f"interval ({interval!r}), giving up. Error: code=UNAVAILABLE "
+            "details='mock\\ndetails' debug_error_string='mock debug_error_string'.",
+        )
+    ]
