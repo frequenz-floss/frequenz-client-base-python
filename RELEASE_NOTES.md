@@ -15,3 +15,6 @@
 ## Bug Fixes
 
 <!-- Here goes notable bug fixes that are worth a special mention or explanation -->
+
+- `ExponentialBackoff` raises `ValueError` at construction if an interval, the multiplier, or jitter is negative or outside the finite floating-point range.
+- `ExponentialBackoff` keeps retrying when the multiplier's power would overflow.
