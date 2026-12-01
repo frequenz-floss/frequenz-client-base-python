@@ -5,6 +5,10 @@
 
 # pylint: disable=chained-comparison
 
+import math
+
+import pytest
+
 from frequenz.client.base import retry
 
 
@@ -105,6 +109,30 @@ class TestLinearBackoff:
 
 class TestExponentialBackoff:
     """Tests for the exponential backoff retry strategy."""
+
+    @pytest.mark.parametrize("value", [-1.0, math.nan, math.inf, -math.inf, 10**400])
+    @pytest.mark.parametrize(
+        "parameter", ["initial_interval", "max_interval", "multiplier", "jitter"]
+    )
+    def test_rejects_invalid_timing_parameters(
+        self, parameter: str, value: object
+    ) -> None:
+        """Reject timing parameters outside the finite, nonnegative range."""
+        assert isinstance(value, (int, float))
+        with pytest.raises(ValueError, match=parameter):
+            retry.ExponentialBackoff(
+                initial_interval=value if parameter == "initial_interval" else 3.0,
+                max_interval=value if parameter == "max_interval" else 60.0,
+                multiplier=value if parameter == "multiplier" else 2.0,
+                jitter=value if parameter == "jitter" else 1.0,
+            )
+
+    def test_accepts_zero_timing_parameters(self) -> None:
+        """Allow zero as an interval, multiplier, and jitter."""
+        strategy = retry.ExponentialBackoff(
+            initial_interval=0.0, max_interval=0.0, multiplier=0.0, jitter=0.0
+        )
+        assert strategy.next_interval() == 0.0
 
     def test_no_limit(self) -> None:
         """Test base case."""
