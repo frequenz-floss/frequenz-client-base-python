@@ -21,7 +21,8 @@
 
 <!-- Here goes notable bug fixes that are worth a special mention or explanation -->
 
-- `ExponentialBackoff` raises `ValueError` at construction if an interval, the multiplier, or jitter is negative or outside the finite floating-point range.
+- `ExponentialBackoff` raises `ValueError` at construction if `initial_interval`, `multiplier` or `jitter` is negative, infinite or NaN, or if `max_interval` is negative or NaN. `max_interval=math.inf` means no maximum.
+- `LinearBackoff` raises `ValueError` at construction if `interval` or `jitter` is negative, infinite or NaN.
 - `ExponentialBackoff` keeps retrying when the multiplier's power would overflow.
 - Receivers created with `include_events=True` now yield data and events in the order they were sent.
 - A receiver created with `include_events=True` after the stream ended now stops at once. It waited forever if it was the first such receiver.
