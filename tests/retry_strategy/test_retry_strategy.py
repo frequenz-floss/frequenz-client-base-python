@@ -8,6 +8,7 @@
 import math
 
 import pytest
+from pytest_mock import MockerFixture
 
 from frequenz.client.base import retry
 
@@ -146,6 +147,66 @@ class TestExponentialBackoff:
         assert strategy.next_interval() == 24.0
         assert strategy.next_interval() == 30.0
         assert strategy.next_interval() == 30.0
+
+    def test_stays_capped_without_overflow(self) -> None:
+        """Keep retrying at the cap after the multiplier power would overflow."""
+        strategy = retry.ExponentialBackoff(jitter=0.0)
+        assert [strategy.next_interval() for _ in range(5)] == [3, 6, 12, 24, 48]
+
+        for _ in range(1_025):
+            assert strategy.next_interval() == 60.0
+        assert strategy.get_progress() == "(1030/∞)"
+
+        assert strategy.copy().next_interval() == 3.0
+        strategy.reset()
+        assert strategy.next_interval() == 3.0
+
+    def test_zero_initial_interval_keeps_retrying(self, mocker: MockerFixture) -> None:
+        """Use only jitter when the initial interval is zero."""
+        mocker.patch("random.uniform", return_value=0.5)
+        strategy = retry.ExponentialBackoff(initial_interval=0.0)
+
+        for _ in range(1_025):
+            assert strategy.next_interval() == 0.5
+
+    def test_large_multiplier_reaches_cap_after_power_overflows(self) -> None:
+        """Apply the cap when the power overflows before reaching it."""
+        strategy = retry.ExponentialBackoff(
+            initial_interval=1e-200, multiplier=1e200, max_interval=60.0, jitter=0.0
+        )
+
+        assert [strategy.next_interval() for _ in range(4)] == [1e-200, 1.0, 60.0, 60.0]
+
+    def test_power_overflow_can_still_leave_interval_below_cap(self) -> None:
+        """Return the scaled interval if it is below the cap."""
+        strategy = retry.ExponentialBackoff(
+            initial_interval=1e-300, multiplier=1e160, max_interval=1e30, jitter=0.0
+        )
+
+        assert strategy.next_interval() == 1e-300
+        assert strategy.next_interval() == pytest.approx(1e-140, abs=0.0)
+        assert strategy.next_interval() == pytest.approx(1e20)
+        assert strategy.next_interval() == 1e30
+
+    def test_scaled_interval_can_overflow_before_reaching_cap(self) -> None:
+        """Apply the cap even if the scaled interval cannot fit in a float."""
+        strategy = retry.ExponentialBackoff(
+            initial_interval=1.0, multiplier=1e200, max_interval=1e300, jitter=0.0
+        )
+
+        assert [strategy.next_interval() for _ in range(4)] == [
+            1.0,
+            1e200,
+            1e300,
+            1e300,
+        ]
+
+    def test_decreasing_interval_can_drop_below_cap(self) -> None:
+        """Keep calculating intervals for a multiplier smaller than one."""
+        strategy = retry.ExponentialBackoff(
+            initial_interval=8, max_interval=3, multiplier=0.5, jitter=0
+        )
+        assert [strategy.next_interval() for _ in range(3)] == [3, 3, 2]
 
     def test_with_limit(self) -> None:
         """Test limit works."""

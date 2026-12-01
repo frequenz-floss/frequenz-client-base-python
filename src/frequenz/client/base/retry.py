@@ -3,6 +3,7 @@
 
 """Implementations for retry strategies."""
 
+import math
 import random
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
@@ -171,6 +172,7 @@ class ExponentialBackoff(Strategy):
         self._limit = limit
 
         self._count = 0
+        self._capped_from: int | None = None
 
     @override
     def next_interval(self) -> float | None:
@@ -185,5 +187,32 @@ class ExponentialBackoff(Strategy):
         if self._limit is not None and self._count >= self._limit:
             return None
         self._count += 1
-        exp_backoff_interval = self._initial * self._multiplier ** (self._count - 1)
+        if self._capped_from is not None and self._count >= self._capped_from:
+            exp_backoff_interval = self._max
+        elif self._initial == 0.0:
+            exp_backoff_interval = 0.0
+        else:
+            exponent = self._count - 1
+            try:
+                exp_backoff_interval = self._initial * self._multiplier**exponent
+            except OverflowError:
+                if self._multiplier <= 1.0:
+                    # The exponent itself is too large to convert to float.
+                    exp_backoff_interval = (
+                        self._initial if self._multiplier == 1.0 else 0.0
+                    )
+                else:
+                    # The power can overflow even when the scaled interval fits.
+                    try:
+                        log_interval = math.log2(self._initial) + exponent * math.log2(
+                            self._multiplier
+                        )
+                        exp_backoff_interval = math.exp2(log_interval)
+                    except OverflowError:
+                        exp_backoff_interval = math.inf
+
+            # With a growing interval and nonnegative jitter, all later retries
+            # will hit the cap once the base interval reaches it.
+            if self._multiplier > 1.0 and exp_backoff_interval >= self._max:
+                self._capped_from = self._count
         return min(exp_backoff_interval + random.uniform(0.0, self._jitter), self._max)
