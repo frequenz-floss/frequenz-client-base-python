@@ -20,6 +20,11 @@ DEFAULT_RETRY_JITTER = 1.0
 """Default retry jitter, in seconds."""
 
 
+def _is_finite_nonnegative(value: float) -> bool:
+    """Return whether `value` is a finite, nonnegative float."""
+    return 0.0 <= value <= float_info.max
+
+
 class Strategy(ABC):
     """Interface for implementing retry strategies."""
 
@@ -92,10 +97,20 @@ class LinearBackoff(Strategy):
 
         Args:
             interval: time to wait for before the next retry, in seconds.
+                Must be finite and nonnegative.
             jitter: a jitter to add to the retry interval.
+                Must be finite and nonnegative.
             limit: max number of retries before giving up.  `None` means no
                 limit, and `0` means no retry.
+
+        Raises:
+            ValueError: If `interval` or `jitter` is invalid.
         """
+        for name, value in (("interval", interval), ("jitter", jitter)):
+            if not _is_finite_nonnegative(value):
+                raise ValueError(
+                    f"{name} must be finite and nonnegative, got {value!r}"
+                )
         self._interval = interval
         self._jitter = jitter
         self._limit = limit
@@ -143,13 +158,14 @@ class ExponentialBackoff(Strategy):
 
         Args:
             initial_interval: Base wait before the first retry, in seconds.
-                Must be nonnegative and fit in a finite float.
+                Must be finite and nonnegative.
             max_interval: Maximum wait, including jitter, in seconds.
                 Must be nonnegative and fit in a finite float.
+                [`math.inf`][] is also accepted and means no maximum.
             multiplier: Factor applied for each retry after the first.
-                Must be nonnegative and fit in a finite float.
+                Must be finite and nonnegative.
             jitter: Maximum jitter to add to the base interval, in seconds.
-                Must be nonnegative and fit in a finite float.
+                Must be finite and nonnegative.
             limit: Maximum number of retries as an integer, or `None` for
                 unlimited retries. A value of `0` or less disables retries.
 
@@ -158,12 +174,18 @@ class ExponentialBackoff(Strategy):
         """
         for name, value in (
             ("initial_interval", initial_interval),
-            ("max_interval", max_interval),
             ("multiplier", multiplier),
             ("jitter", jitter),
         ):
-            if not 0.0 <= value <= float_info.max:
-                raise ValueError(f"{name} must be finite and nonnegative")
+            if not _is_finite_nonnegative(value):
+                raise ValueError(
+                    f"{name} must be finite and nonnegative, got {value!r}"
+                )
+        if not (_is_finite_nonnegative(max_interval) or max_interval == math.inf):
+            raise ValueError(
+                "max_interval must be nonnegative and fit in a finite float, "
+                f"or be math.inf, got {max_interval!r}"
+            )
 
         self._initial = float(initial_interval)
         self._max = float(max_interval)
