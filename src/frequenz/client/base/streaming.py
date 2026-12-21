@@ -398,6 +398,9 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
             transform: A function to transform the input type to the output type.
             retry_strategy: The retry strategy to use, when the connection is lost. Defaults
                 to retries every 3 seconds, with a jitter of 1 second, indefinitely.
+                The strategy resets on the first message of each attempt, even if
+                transforming the message fails. A retry limit applies only to the
+                retries since the last reset, not to the total.
             retry_on_exhausted_stream: Whether to retry when the stream is exhausted, i.e.
                 when the server closes the stream. Defaults to False.
         """
@@ -558,7 +561,11 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
 
                 self._send_event(StreamStarted())
 
+                received_message = False
                 async for msg in call:
+                    if not received_message:
+                        self._retry_strategy.reset()
+                        received_message = True
                     try:
                         transformed = self._transform(msg)
                     except Exception:  # pylint: disable=broad-exception-caught
