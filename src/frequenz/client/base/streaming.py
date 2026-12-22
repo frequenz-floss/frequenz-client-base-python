@@ -305,13 +305,19 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
 
     Example:
         ```python
-        from frequenz.client.base import (
+        import asyncio
+        from collections.abc import AsyncIterable
+
+        import grpc.aio
+        from frequenz.channels import Receiver
+
+        from frequenz.client.base.streaming import (
             GrpcStreamBroadcaster,
+            StreamEvent,
             StreamFatalError,
             StreamRetrying,
             StreamStarted,
         )
-        from frequenz.channels import Receiver # Assuming Receiver is available
 
         # Dummy async iterable for demonstration
         async def async_range(fail_after: int = -1) -> AsyncIterable[int]:

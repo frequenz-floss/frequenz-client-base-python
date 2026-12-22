@@ -93,7 +93,9 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
 
         ```python
         from collections.abc import AsyncIterable
+        from frequenz.client.base.channel import ChannelOptions
         from frequenz.client.base.client import BaseApiClient, call_stub_method
+        from frequenz.client.base.exception import ClientNotConnected
         from frequenz.client.base.streaming import GrpcStreamBroadcaster
         from frequenz.channels import Receiver
 
