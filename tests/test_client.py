@@ -3,8 +3,11 @@
 
 """Tests for the BaseApiClient class."""
 
+import gc
+import inspect
 import re
 import warnings
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -85,13 +88,14 @@ def create_client_with_mocks(  # pylint: disable=too-many-arguments
     mock_parse_grpc_uri = mocker.patch(
         "frequenz.client.base.client.parse_grpc_uri", return_value=mock_channel
     )
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
+    if not auto_connect:
+        kwargs["connect"] = False
     if channel_defaults is not None:
         kwargs["channel_defaults"] = channel_defaults
     client = BaseApiClient(
         server_url=server_url,
         create_stub=mock_create_stub,
-        connect=auto_connect,
         auth_key=auth_key,
         sign_secret=sign_secret,
         **kwargs,
@@ -234,6 +238,117 @@ async def test_base_api_client_async_context_manager(
     mocks.channel.__aexit__.assert_called_once_with(None, None, None)
     assert client.server_url == _DEFAULT_SERVER_URL
     _assert_is_disconnected(client)
+
+
+@pytest.mark.parametrize("connect", [True, False])
+def test_connect_argument_is_deprecated(
+    connect: bool, mocker: pytest_mock.MockFixture
+) -> None:
+    """Warn at the caller and keep honoring the argument."""
+    mocker.patch("frequenz.client.base.client.parse_grpc_uri")
+    with pytest.deprecated_call(match="The argument connect in .*") as record:
+        client = BaseApiClient(_DEFAULT_SERVER_URL, mock.MagicMock(), connect=connect)
+
+    assert [warning.filename for warning in record] == [__file__]
+    assert client.is_connected is connect
+
+
+@pytest.mark.parametrize("attribute", ["channel", "_stub"])
+def test_implicit_connection_is_deprecated(
+    attribute: str, mocker: pytest_mock.MockFixture
+) -> None:
+    """Warn once, at the caller, if the client is used without connecting it."""
+    client, mocks = create_client_with_mocks(mocker)
+    with pytest.deprecated_call(match="The automatic connection in .*") as record:
+        assert getattr(client, attribute) is getattr(mocks, attribute.strip("_"))
+
+    assert [warning.filename for warning in record] == [__file__]
+    with _asserting_no_deprecations():
+        getattr(client, attribute)
+
+
+def test_stub_can_be_patched(mocker: pytest_mock.MockFixture) -> None:
+    """Restore the original stub after patching it."""
+    client, mocks = create_client_with_mocks(mocker)
+    client.connect()
+    fake = mock.MagicMock()
+    with mock.patch.object(client, "_stub", fake):
+        assert client._stub is fake  # pylint: disable=protected-access
+    assert client._stub is mocks.stub  # pylint: disable=protected-access
+
+
+async def test_guarded_connect_is_not_deprecated(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Don't warn in a context manager if `connect()` is overridden."""
+    mocker.patch("frequenz.client.base.client.parse_grpc_uri")
+
+    class _Client(BaseApiClient[mock.MagicMock]):
+        def connect(self, *args: Any, **kwargs: Any) -> None:
+            if not self.is_connected:
+                super().connect(*args, **kwargs)
+
+    with _asserting_no_deprecations():
+        async with _Client(_DEFAULT_SERVER_URL, mock.MagicMock()) as client:
+            assert client._stub is not None  # pylint: disable=protected-access
+
+
+class _Application:
+    """An application that creates a client in its constructor."""
+
+    def __init__(self) -> None:
+        """Create a client."""
+        self.client = _CleanupClient()
+        self.creation_line = inspect.getsourcelines(_Application.__init__)[1] + 2
+
+
+class _Value:
+    """A value that supports weak references."""
+
+
+def test_implicit_connection_warning_mentions_the_client(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Mention the client and its creation, as the warning might point to a library."""
+    mocker.patch("frequenz.client.base.client.parse_grpc_uri")
+    app = _Application()
+    place = re.escape(f" created at {__file__}:{app.creation_line}.")
+    with pytest.deprecated_call(match=_class_pattern(_CleanupClient) + place):
+        _ = app.client.channel
+
+
+def test_creating_a_client_keeps_no_variables_alive(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Let the function creating a client delete its variables."""
+    mocker.patch("frequenz.client.base.client.parse_grpc_uri")
+
+    def create(value: _Value) -> tuple[_CleanupClient, bool]:
+        reference = weakref.ref(value)
+        client = _CleanupClient()
+        del value
+        gc.collect()
+        return client, reference() is None
+
+    _, is_deleted = create(_Value())
+    assert is_deleted
+
+
+async def test_explicit_connection_is_not_deprecated(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Don't warn if the client is connected before using it."""
+    with _asserting_no_deprecations():
+        client, mocks = create_client_with_mocks(mocker)
+        client.connect()
+        assert client.channel is mocks.channel
+        assert client._stub is mocks.stub  # pylint: disable=protected-access
+        await client.disconnect()
+
+        client, mocks = create_client_with_mocks(mocker)
+        async with client:
+            assert client.channel is mocks.channel
+            assert client._stub is mocks.stub  # pylint: disable=protected-access
 
 
 @pytest.mark.parametrize("credential", ["auth_key", "sign_secret"])
