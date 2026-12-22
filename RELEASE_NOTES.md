@@ -2,11 +2,13 @@
 
 ## Summary
 
-<!-- Here goes a general summary of what this release is about -->
+In v0.12.0 clients will be single-use: they won't connect in the constructor, and they can't be connected again after disconnecting. This release deprecates what will stop working, so you can prepare your code in advance. Some of the changes can't show a warning, so please read the upgrade notes too.
+
+`GrpcStreamBroadcaster` now starts streaming when its first receiver is created, and its receivers don't wait forever anymore if an unexpected error ends the stream.
 
 ## Upgrading
 
-<!-- Here goes notes on how to upgrade from previous versions, including deprecations and what they should be replaced with -->
+Python hides most deprecation warnings by default. To see them, run your application with `python -W default::DeprecationWarning`.
 
 - `GrpcStreamBroadcaster` now starts streaming when the first receiver is created with `new_receiver()`, and not when the broadcaster is created. If your code or tests need the stream to start, create a receiver. `is_running` is `True` even before the stream starts, and only becomes `False` when the stream ends or is stopped.
 - Using a client without entering an `async with` block or calling `connect()` first is deprecated. Prefer `async with`, which also disconnects the client, and use `connect()` only where it's not a good fit. In v0.12.0 the constructor won't connect anymore, so using the client will raise `ClientNotConnected`. `async with` and `connect()` work in v0.11.x too, because connecting does nothing if the client is already connected. Call `connect()` even if `is_connected` is already `True`, otherwise you still get the warning in v0.11.x. Also check code that relies on `is_connected` being `True` for a new client, because that can't warn.
@@ -44,12 +46,8 @@
 
 ## New Features
 
-<!-- Here goes the main new features and examples or instructions on how to use them -->
-
 - `GrpcStreamBroadcaster` can be created without a running event loop and before the client is connected, for example in the constructor of a client. Only `new_receiver()` needs them.
 
 ## Bug Fixes
-
-<!-- Here goes notable bug fixes that are worth a special mention or explanation -->
 
 - `GrpcStreamBroadcaster` receivers now return their queued messages and then stop if an unexpected error ends the stream, for example if the client is not connected. Before, they waited forever. The error is logged with a traceback. Receivers also stop when the gRPC channel is closed, for example by `disconnect()`, but only with `grpcio` v1.83.0 or newer. With older versions, call `stop()` on the broadcaster before disconnecting.
