@@ -5,6 +5,8 @@
 
 import abc
 import inspect
+import sys
+import warnings
 from collections.abc import Awaitable, Callable
 from types import EllipsisType
 from typing import Any, Generic, Self, TypeVar, overload
@@ -28,6 +30,13 @@ from .signing import (
 
 StubT = TypeVar("StubT")
 """The type of the gRPC stub."""
+
+
+def _describe_class(cls: type[Any]) -> str:
+    """Return the fully qualified name of a class and the file that defines it."""
+    name = f"{cls.__module__}.{cls.__qualname__}"
+    file = getattr(sys.modules.get(cls.__module__), "__file__", None)
+    return f"{name} ({file})" if file else name
 
 
 class BaseApiClient(abc.ABC, Generic[StubT]):
@@ -288,8 +297,28 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         """Disconnect from the server.
 
         If the client is not connected, this method does nothing.
+
+        Deprecated:
+            Relying on this method to call an overridden `__aexit__()` is deprecated
+            since v0.11.7. Override both methods and clean up in both, because in
+            v0.11.x `async with` doesn't call this method. The cleanup must be safe to
+            run twice.
         """
+        # Disconnect first, in case warnings are configured to raise an error
         await self.__aexit__(None, None, None)
+        for cls in type(self).__mro__:
+            if cls is BaseApiClient:
+                break
+            if "__aexit__" in vars(cls) and "disconnect" not in vars(cls):
+                warnings.warn(
+                    "Calling an overridden __aexit__() from the method disconnect() in "
+                    "frequenz.client.base.client.BaseApiClient is deprecated. "
+                    f"Override disconnect() in {_describe_class(cls)} too, and clean up "
+                    "in both methods. The cleanup must be safe to run twice.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                break
 
     async def __aenter__(self) -> Self:
         """Enter a context manager."""

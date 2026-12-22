@@ -3,8 +3,12 @@
 
 """Tests for the BaseApiClient class."""
 
-from collections.abc import Callable
+import re
+import warnings
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 from unittest import mock
 
 import grpc.aio
@@ -18,6 +22,19 @@ from frequenz.client.base.client import (
     call_stub_method,
 )
 from frequenz.client.base.exception import ClientNotConnected, UnknownError
+
+
+@contextmanager
+def _asserting_no_deprecations() -> Iterator[None]:
+    """Fail if the block raises a deprecation warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        yield
+
+
+def _class_pattern(cls: type[Any]) -> str:
+    """Return a pattern matching how warnings mention a class of this module."""
+    return re.escape(f"{__name__}.{cls.__qualname__} ({__file__})")
 
 
 def _auto_connect_name(auto_connect: bool) -> str:
@@ -216,6 +233,112 @@ async def test_base_api_client_async_context_manager(
     mocks.channel.__aexit__.assert_called_once_with(None, None, None)
     assert client.server_url == _DEFAULT_SERVER_URL
     _assert_is_disconnected(client)
+
+
+class _CleanupClient(BaseApiClient[mock.MagicMock]):
+    """A client that records its cleanups."""
+
+    def __init__(self) -> None:
+        """Create a client."""
+        super().__init__(_DEFAULT_SERVER_URL, mock.MagicMock())
+        self.cleanups: list[str] = []
+
+
+class _AexitClient(_CleanupClient):
+    """A client that only overrides `__aexit__()`."""
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        """Clean up and disconnect."""
+        self.cleanups.append("aexit")
+        return await super().__aexit__(*args)
+
+
+class _LoggingClient(_AexitClient):
+    """A client that inherits the cleanup and overrides `disconnect()`."""
+
+    async def disconnect(self) -> None:
+        """Record the call and disconnect."""
+        self.cleanups.append("disconnect")
+        await super().disconnect()
+
+
+class _MigratedClient(_CleanupClient):
+    """A client that cleans up in both methods."""
+
+    async def disconnect(self) -> None:
+        """Clean up and disconnect."""
+        self.cleanups.append("disconnect")
+        await super().disconnect()
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        """Clean up and disconnect."""
+        self.cleanups.append("aexit")
+        return await super().__aexit__(*args)
+
+
+class _DelegatingClient(_CleanupClient):
+    """A client whose `disconnect()` calls the base `__aexit__()`."""
+
+    async def disconnect(self) -> None:
+        """Disconnect."""
+        self.cleanups.append("disconnect")
+        await super().__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize(
+    "client_class, on_disconnect, on_exit, warns",
+    [
+        (_AexitClient, ["aexit"], ["aexit"], True),
+        (_LoggingClient, ["disconnect", "aexit"], ["aexit"], True),
+        (_MigratedClient, ["disconnect", "aexit"], ["aexit"], False),
+        (_DelegatingClient, ["disconnect"], [], False),
+    ],
+)
+async def test_cleanup_in_subclasses(
+    client_class: type[_CleanupClient],
+    on_disconnect: list[str],
+    on_exit: list[str],
+    warns: bool,
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Keep calling the same overrides, and warn if the cleanup will be lost."""
+    channel = mock.MagicMock(name="channel", spec=grpc.aio.Channel)
+    mocker.patch("frequenz.client.base.client.parse_grpc_uri", return_value=channel)
+
+    client = client_class()
+    with _asserting_no_deprecations():
+        async with client:
+            pass
+    assert client.cleanups == on_exit
+    assert not client.is_connected
+
+    client = client_class()
+    if warns:
+        with pytest.deprecated_call(match=_class_pattern(_AexitClient)) as record:
+            await client.disconnect()
+        assert [warning.filename for warning in record] == [__file__]
+    else:
+        with _asserting_no_deprecations():
+            await client.disconnect()
+    assert client.cleanups == on_disconnect
+    assert not client.is_connected
+    assert channel.__aexit__.await_count == 2
+
+
+async def test_disconnect_if_the_warning_is_an_error(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Clean up and disconnect even if the deprecation warning is raised."""
+    channel = mock.MagicMock(name="channel", spec=grpc.aio.Channel)
+    mocker.patch("frequenz.client.base.client.parse_grpc_uri", return_value=channel)
+    client = _AexitClient()
+
+    with _asserting_no_deprecations(), pytest.raises(DeprecationWarning):
+        await client.disconnect()
+
+    assert client.cleanups == ["aexit"]
+    assert not client.is_connected
+    channel.__aexit__.assert_awaited_once_with(None, None, None)
 
 
 def _transform_name(transform: bool) -> str:
