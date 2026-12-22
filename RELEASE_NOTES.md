@@ -9,6 +9,8 @@
 <!-- Here goes notes on how to upgrade from previous versions, including deprecations and what they should be replaced with -->
 
 - `GrpcStreamBroadcaster` now starts streaming when the first receiver is created with `new_receiver()`, and not when the broadcaster is created. If your code or tests need the stream to start, create a receiver. `is_running` is `True` even before the stream starts, and only becomes `False` when the stream ends or is stopped.
+- Passing `server_url`, `auth_key` or `sign_secret` to `BaseApiClient.connect()` is deprecated, and v0.12.0 won't accept them. Pass them to the constructor instead.
+- Connecting a client again after disconnecting it is deprecated, and v0.12.0 won't allow it. Create a new client instead. This includes entering an `async with` block again with the same client.
 - Relying on `BaseApiClient.disconnect()` to call an overridden `__aexit__()` is deprecated. In v0.12.0 it's the other way around: `__aexit__()` calls `disconnect()`. If your client overrides `__aexit__()` to clean up resources, move the cleanup to a method that is safe to call twice, and call it from overrides of both `disconnect()` and `__aexit__()`. This works in all versions:
 
     ```python
@@ -27,6 +29,8 @@
 
     - Your client already overrides both methods, but only cleans up in `__aexit__()`. In v0.12.0 an explicit `disconnect()` would skip that cleanup.
     - Your `disconnect()` override calls `super().__aexit__()`. In v0.12.0 this would recurse forever. Change both overrides to look like the example above, where each one cleans up and calls the `super()` method with the same name. If you only change `disconnect()` and your `__aexit__()` calls `self.disconnect()`, v0.11.x recurses forever.
+
+- The minimum supported version of `typing-extensions` is now v4.16.0.
 
 ## New Features
 

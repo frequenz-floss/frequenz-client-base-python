@@ -162,7 +162,8 @@ def test_base_api_client_connect(
     mocks.parse_grpc_uri.reset_mock()
     mocks.create_stub.reset_mock()
 
-    client.connect(new_server_url)
+    with pytest.deprecated_call(match="Passing settings to .* is deprecated"):
+        client.connect(new_server_url)
 
     assert client.channel is mocks.channel
     assert client._stub is mocks.stub  # pylint: disable=protected-access
@@ -233,6 +234,75 @@ async def test_base_api_client_async_context_manager(
     mocks.channel.__aexit__.assert_called_once_with(None, None, None)
     assert client.server_url == _DEFAULT_SERVER_URL
     _assert_is_disconnected(client)
+
+
+@pytest.mark.parametrize("credential", ["auth_key", "sign_secret"])
+@pytest.mark.parametrize("value", ["new", None])
+def test_connect_with_credentials_is_deprecated(
+    credential: str, value: str | None, mocker: pytest_mock.MockFixture
+) -> None:
+    """Warn at the caller and apply the credentials."""
+    client, mocks = create_client_with_mocks(mocker, auth_key="old", sign_secret="old")
+    with pytest.deprecated_call(match="Passing settings to .* is deprecated") as record:
+        client.connect(**{credential: value})
+
+    assert [warning.filename for warning in record] == [__file__]
+    assert mocks.parse_grpc_uri.call_count == 2
+    _, interceptors = mocks.parse_grpc_uri.call_args.args
+    assert len(interceptors) == (2 if value is None else 4)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"server_url": None}, {"auth_key": ...}, {"sign_secret": ...}]
+)
+def test_connect_with_default_arguments_is_deprecated(
+    kwargs: dict[str, Any], mocker: pytest_mock.MockFixture
+) -> None:
+    """Warn about arguments that don't change anything, as they will be removed too."""
+    client, mocks = create_client_with_mocks(mocker)
+    with pytest.deprecated_call(match="Passing settings to .* is deprecated"):
+        client.connect(**kwargs)
+    assert mocks.parse_grpc_uri.call_count == 1
+
+
+def test_constructor_passes_settings_to_overridden_connect(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Keep passing the settings to overrides, without warning."""
+    mocker.patch("frequenz.client.base.client.parse_grpc_uri")
+    calls: list[dict[str, Any]] = []
+
+    class _Client(BaseApiClient[mock.MagicMock]):
+        def connect(self, server_url: str | None = None, **kwargs: Any) -> None:
+            calls.append({"server_url": server_url, **kwargs})
+            super().connect(server_url, **kwargs)
+
+    with _asserting_no_deprecations():
+        client = _Client(_DEFAULT_SERVER_URL, mock.MagicMock(), auth_key="key")
+    assert client.is_connected
+    assert calls == [
+        {"server_url": _DEFAULT_SERVER_URL, "auth_key": "key", "sign_secret": None}
+    ]
+
+
+@pytest.mark.parametrize("use_context_manager", [True, False])
+async def test_reconnect_is_deprecated(
+    use_context_manager: bool, mocker: pytest_mock.MockFixture
+) -> None:
+    """Warn once at the caller and reconnect."""
+    client, _ = create_client_with_mocks(mocker)
+    await client.disconnect()
+
+    with pytest.deprecated_call(
+        match=r"Create a new .*\.BaseApiClient \(.*client\.py\)"
+    ) as record:
+        if use_context_manager:
+            await client.__aenter__()  # pylint: disable=unnecessary-dunder-call
+        else:
+            client.connect()
+
+    assert [warning.filename for warning in record] == [__file__]
+    assert client.is_connected
 
 
 class _CleanupClient(BaseApiClient[mock.MagicMock]):

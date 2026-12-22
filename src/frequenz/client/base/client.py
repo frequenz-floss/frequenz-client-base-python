@@ -16,6 +16,7 @@ from grpc.aio import (
     Channel,
     ClientInterceptor,
 )
+from typing_extensions import deprecated, sentinel
 
 from .authentication import (
     AuthenticationInterceptorUnaryStream,
@@ -39,6 +40,11 @@ def _describe_class(cls: type[Any]) -> str:
     return f"{name} ({file})" if file else name
 
 
+_OMITTED = sentinel("_OMITTED")
+"""The default of deprecated arguments, to know if they were passed."""
+
+
+# pylint: disable-next=too-many-instance-attributes
 class BaseApiClient(abc.ABC, Generic[StubT]):
     """A base class for API clients.
 
@@ -204,10 +210,16 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         self._sign_secret = sign_secret
         self._channel: Channel | None = None
         self._stub: StubT | None = None
+        self._was_disconnected: bool = False
+        self._is_initializing: bool = True
+        """Whether the constructor is running, as it passes settings to `connect()`."""
+
         if connect:
+            # Subclasses might override `connect()` and use these arguments
             self.connect(
                 server_url=self._server_url, auth_key=auth_key, sign_secret=sign_secret
             )
+        self._is_initializing = False
 
     @property
     def server_url(self) -> str:
@@ -240,18 +252,39 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         """Whether the client is connected to the server."""
         return self._channel is not None
 
+    @overload
+    def connect(self) -> None: ...
+
+    @overload
+    @deprecated(
+        "Passing settings to frequenz.client.base.client.BaseApiClient.connect is "
+        "deprecated. Pass them to the constructor instead."
+    )
     def connect(
         self,
         server_url: str | None = None,
         *,
         auth_key: str | None | EllipsisType = ...,
         sign_secret: str | None | EllipsisType = ...,
-    ) -> None:
-        """Connect to the server, possibly using a new URL.
+    ) -> None: ...
 
-        If the client is already connected and the URL is the same as the previous URL,
-        this method does nothing. If you want to force a reconnection, you can call
-        [disconnect()][frequenz.client.base.client.BaseApiClient.disconnect] first.
+    def connect(
+        self,
+        server_url: str | None | _OMITTED = _OMITTED,
+        *,
+        auth_key: str | None | EllipsisType | _OMITTED = _OMITTED,
+        sign_secret: str | None | EllipsisType | _OMITTED = _OMITTED,
+    ) -> None:
+        """Connect to the server.
+
+        If the client is already connected, this method does nothing, unless a deprecated
+        argument changes the settings.
+
+        Deprecated:
+            All arguments are deprecated since v0.11.7. Pass the settings to the
+            constructor instead. Calling this method after
+            [`disconnect()`][frequenz.client.base.client.BaseApiClient.disconnect] is
+            deprecated too. Create a new client instead.
 
         Args:
             server_url: The URL of the server to connect to. If not provided, the
@@ -259,8 +292,27 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
             auth_key: The API key to use when connecting to the service. If an Ellipsis
                 is provided, the previously used auth_key is used.
             sign_secret: The secret to use when creating message HMAC. If an Ellipsis is
-                provided,
+                provided, the previously used sign_secret is used.
         """
+        has_arguments = any(
+            argument is not _OMITTED for argument in (server_url, auth_key, sign_secret)
+        )
+        if has_arguments and not self._is_initializing:
+            warnings.warn(
+                "Passing settings to frequenz.client.base.client.BaseApiClient.connect "
+                "is deprecated. Pass them to the constructor instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self._warn_if_reconnecting(stacklevel=3)
+
+        if server_url is _OMITTED:
+            server_url = None
+        if auth_key is _OMITTED:
+            auth_key = ...
+        if sign_secret is _OMITTED:
+            sign_secret = ...
+
         reconnect = False
         if server_url is not None and server_url != self._server_url:  # URL changed
             self._server_url = server_url
@@ -322,6 +374,7 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
 
     async def __aenter__(self) -> Self:
         """Enter a context manager."""
+        self._warn_if_reconnecting(stacklevel=3)
         self.connect()
         return self
 
@@ -332,12 +385,29 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         _exc_tb: Any | None,
     ) -> bool | None:
         """Exit a context manager."""
+        self._was_disconnected = True
         if self._channel is None:
             return None
         result = await self._channel.__aexit__(_exc_type, _exc_val, _exc_tb)
         self._channel = None
         self._stub = None
         return result
+
+    def _warn_if_reconnecting(self, *, stacklevel: int) -> None:
+        """Warn if this client was already disconnected.
+
+        Args:
+            stacklevel: The stack level of the code that is reconnecting.
+        """
+        if not self._was_disconnected:
+            return
+        self._was_disconnected = False
+        warnings.warn(
+            "Reconnecting a disconnected frequenz.client.base.client.BaseApiClient is "
+            f"deprecated. Create a new {_describe_class(type(self))} instead.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
 
 
 StubOutT = TypeVar("StubOutT")
