@@ -294,9 +294,10 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
     when the connection is lost, and broadcasting the received messages to
     multiple receivers.
 
-    The stream is started when the class is initialized, and can be stopped
-    with the `stop` method. New receivers can be created with the
-    `new_receiver` method, which will receive the streamed messages.
+    The stream is started when the first receiver is created with the
+    `new_receiver` method. It runs until it ends or is stopped with the `stop`
+    method, even if all receivers are closed. More receivers can be created while
+    it runs, and they will receive the messages streamed from then on.
 
     If `include_events=True` is passed to `new_receiver`, the receiver will
     also get state change messages (`StreamStarted`, `StreamRetrying`,
@@ -417,7 +418,8 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
         self._mixed_receivers: weakref.WeakSet[_MixedReceiver[OutputT]] = (
             weakref.WeakSet()
         )
-        self._task = asyncio.create_task(self._run())
+        self._task: asyncio.Task[None] | None = None
+        """The task running the stream, or `None` if it was never started."""
 
     @overload
     def new_receiver(
@@ -439,7 +441,9 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
         include_events: bool,
     ) -> channels.Receiver[StreamEvent | OutputT]: ...
 
-    def new_receiver(
+    # We need the `noqa: DOC503` because `pydoclint` can't figure out that
+    # `asyncio.get_running_loop()` raises a `RuntimeError`.
+    def new_receiver(  # noqa: DOC503
         self,
         *,
         maxsize: int = 50,
@@ -448,6 +452,11 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
         include_events: bool = False,
     ) -> channels.Receiver[StreamEvent | OutputT]:
         """Create a new receiver for the stream.
+
+        The first receiver starts the stream, so there must be a running event loop,
+        and `stream_method` must be ready to be called, e.g. the client must be
+        connected. If the stream already ended or was stopped, the new receiver stops
+        immediately.
 
         Args:
             maxsize: The maximum number of messages to buffer. Must be at least 1.
@@ -478,38 +487,56 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
 
         Raises:
             ValueError: If `maxsize` is less than 1.
+            RuntimeError: If this call has to start the stream and there is no running
+                event loop.
         """
         if maxsize < 1:
             raise ValueError(f"maxsize must be at least 1, got {maxsize}")
 
-        if not include_events:
-            return self._data_channel.new_receiver(
+        starts_stream = self._task is None and not self._data_channel.is_closed
+        if starts_stream:
+            # Raises if there is no running loop, before adding the receiver
+            asyncio.get_running_loop()
+
+        receiver: channels.Receiver[StreamEvent | OutputT]
+        if include_events:
+            mixed_receiver = _MixedReceiver[OutputT](
+                name=f"GrpcStreamBroadcaster-{self._stream_name}",
+                maxsize=maxsize,
+                warn_on_overflow=warn_on_overflow,
+                recovery_period=overflow_recovery_period.total_seconds(),
+                stream_closed=self._data_channel.is_closed,
+                on_close=self._mixed_receivers.discard,
+            )
+            self._mixed_receivers.add(mixed_receiver)
+            receiver = mixed_receiver
+        else:
+            receiver = self._data_channel.new_receiver(
                 limit=maxsize, warn_on_overflow=warn_on_overflow
             )
 
-        receiver = _MixedReceiver[OutputT](
-            name=f"GrpcStreamBroadcaster-{self._stream_name}",
-            maxsize=maxsize,
-            warn_on_overflow=warn_on_overflow,
-            recovery_period=overflow_recovery_period.total_seconds(),
-            stream_closed=self._data_channel.is_closed,
-            on_close=self._mixed_receivers.discard,
-        )
-        self._mixed_receivers.add(receiver)
+        # Start only after adding the receiver, so it doesn't miss anything
+        if starts_stream:
+            self._task = asyncio.create_task(self._run())
         return receiver
 
     @property
     def is_running(self) -> bool:
-        """Return whether the streaming helper is running.
+        """Return whether the stream is running or waiting for the first receiver.
 
         Returns:
-            Whether the streaming helper is running.
+            `True` until the stream ends or is stopped, even if it has not started yet.
         """
+        if self._task is None:
+            return not self._data_channel.is_closed
         return not self._task.done()
 
     async def stop(self) -> None:
         """Stop the streaming helper."""
         _logger.info("%s: stopping the stream", self._stream_name)
+        if self._task is None:
+            await self._end_stream()
+            return
         if self._task.done():
             return
         self._task.cancel()
