@@ -20,6 +20,7 @@ import pytest
 from frequenz.channels import Receiver, ReceiverStoppedError
 
 from frequenz.client.base import retry, streaming
+from frequenz.client.base.exception import ClientNotConnected
 from frequenz.client.base.streaming import (
     StreamEvent,
     StreamFatalError,
@@ -164,10 +165,15 @@ async def test_streaming_success_retry_on_exhausted(
     assert caplog.record_tuples == [
         (
             "frequenz.client.base.streaming",
+            logging.INFO,
+            "test_helper: starting to stream",
+        ),
+        (
+            "frequenz.client.base.streaming",
             logging.ERROR,
             "test_helper: connection ended, retry limit exceeded (mock progress), "
             "giving up. Stream exhausted.",
-        )
+        ),
     ]
 
 
@@ -204,8 +210,13 @@ async def test_streaming_success(
         (
             "frequenz.client.base.streaming",
             logging.INFO,
+            "test_helper: starting to stream",
+        ),
+        (
+            "frequenz.client.base.streaming",
+            logging.INFO,
             "test_helper: connection closed, stream exhausted",
-        )
+        ),
     ]
 
 
@@ -506,6 +517,163 @@ async def _finished(helper: streaming.GrpcStreamBroadcaster[int, str]) -> None:
             await asyncio.sleep(0)
 
 
+async def test_stop_before_first_receiver() -> None:
+    """Don't start the stream if it was already stopped."""
+    factory = mock.Mock()
+    helper: streaming.GrpcStreamBroadcaster[int, str] = streaming.GrpcStreamBroadcaster(
+        "test", factory, _transformer
+    )
+    await helper.stop()
+    await helper.stop()
+
+    assert not helper.is_running
+    async with asyncio.timeout(1):
+        for include_events in (True, False):
+            with pytest.raises(ReceiverStoppedError):
+                await helper.new_receiver(include_events=include_events).receive()
+    assert not helper.is_running
+    factory.assert_not_called()
+
+
+@pytest.mark.skipif(
+    tuple(int(part) for part in grpc.__version__.split(".")[:2]) < (1, 83),
+    reason="grpcio < 1.83.0 doesn't cancel the stream when the channel is closed",
+)
+async def test_closed_grpc_channel_stops_receivers() -> None:
+    """Drain both receivers after closing an active gRPC channel."""
+
+    async def stream(
+        _request: bytes, _context: "grpc.aio.ServicerContext[bytes, bytes]"
+    ) -> AsyncIterator[bytes]:
+        yield b"first"
+        await asyncio.Event().wait()
+
+    server = grpc.aio.server()
+    server.add_generic_rpc_handlers(
+        [
+            grpc.method_handlers_generic_handler(
+                "test.Test", {"Stream": grpc.unary_stream_rpc_method_handler(stream)}
+            )
+        ]
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            method = channel.unary_stream(
+                "/test.Test/Stream",
+                request_serializer=bytes,
+                response_deserializer=bytes,
+            )
+            helper = streaming.GrpcStreamBroadcaster(
+                "test", lambda: method(b""), bytes.decode
+            )
+            probe = helper.new_receiver()
+            plain = helper.new_receiver()
+            mixed = helper.new_receiver(include_events=True)
+            try:
+                async with asyncio.timeout(2):
+                    assert await probe.receive() == "first"
+                    await channel.close(grace=None)
+                    assert await plain.receive() == "first"
+                    assert await mixed.receive() == StreamStarted()
+                    assert await mixed.receive() == "first"
+                    for receiver in (plain, mixed):
+                        with pytest.raises(ReceiverStoppedError):
+                            await receiver.receive()
+                await _finished(helper)
+                # pylint: disable-next=protected-access
+                assert helper._task is not None and helper._task.cancelled()
+            finally:
+                await helper.stop()
+    finally:
+        await server.stop(None)
+
+
+async def test_unexpected_error_stops_receivers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Log an unexpected retry failure and drain without a fatal event."""
+    go = asyncio.Event()
+    rpc_error = make_error()
+    unexpected = RuntimeError("stub is unavailable")
+    attempts = mock.Mock(side_effect=[_burst(go, 1, rpc_error)(), unexpected])
+    helper: streaming.GrpcStreamBroadcaster[int, str] = streaming.GrpcStreamBroadcaster(
+        "test", attempts, _transformer, retry.LinearBackoff(interval=0, jitter=0)
+    )
+    plain = helper.new_receiver()
+    mixed = helper.new_receiver(include_events=True)
+    go.set()
+    try:
+        assert await _drain(mixed) == [
+            StreamStarted(),
+            _transformer(0),
+            StreamRetrying(timedelta(0), rpc_error),
+        ]
+        async with asyncio.timeout(1):
+            assert [item async for item in plain] == [_transformer(0)]
+        await _finished(helper)
+        assert attempts.call_count == 2
+        assert any(
+            record.exc_info and record.exc_info[1] is unexpected
+            for record in caplog.records
+        )
+    finally:
+        await helper.stop()
+        await helper.stop()
+
+
+async def test_receivers_stop_if_client_is_not_connected() -> None:
+    """Stop the receivers created before the client is connected, and later ones."""
+    not_connected = ClientNotConnected(server_url="grpc://test", operation="stub")
+    helper: streaming.GrpcStreamBroadcaster[int, str] = streaming.GrpcStreamBroadcaster(
+        "test", mock.Mock(side_effect=not_connected), _transformer
+    )
+    plain = helper.new_receiver()
+    mixed = helper.new_receiver(include_events=True)
+
+    assert await _drain(plain) == []
+    assert await _drain(mixed) == []
+    assert not helper.is_running
+    assert await _drain(helper.new_receiver()) == []
+    assert await _drain(helper.new_receiver(include_events=True)) == []
+
+
+async def test_stop_before_stream_starts() -> None:
+    """Close both receiver kinds if cancellation prevents the task from starting."""
+    factory = mock.Mock()
+    helper: streaming.GrpcStreamBroadcaster[int, str] = streaming.GrpcStreamBroadcaster(
+        "test", factory, _transformer
+    )
+    plain = helper.new_receiver()
+    mixed = helper.new_receiver(include_events=True)
+    await helper.stop()
+    await helper.stop()
+    factory.assert_not_called()
+    async with asyncio.timeout(1):
+        for receiver in (plain, mixed):
+            with pytest.raises(ReceiverStoppedError):
+                await receiver.receive()
+
+
+async def test_cancelled_stop_closes_receivers() -> None:
+    """Close the receivers even if the caller of `stop()` is cancelled."""
+    helper: streaming.GrpcStreamBroadcaster[int, str] = streaming.GrpcStreamBroadcaster(
+        "test", mock.Mock(), _transformer
+    )
+    receivers = [helper.new_receiver(), helper.new_receiver(include_events=True)]
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0):
+            await helper.stop()
+
+    assert not helper.is_running
+    receivers += [helper.new_receiver(), helper.new_receiver(include_events=True)]
+    async with asyncio.timeout(1):
+        for receiver in receivers:
+            with pytest.raises(ReceiverStoppedError):
+                await receiver.receive()
+
+
 async def _drain(rx: Receiver[StreamEvent | str]) -> list[StreamEvent | str]:
     """Read all messages until the receiver stops."""
     async with asyncio.timeout(1):
@@ -786,12 +954,75 @@ async def test_late_receiver() -> None:
     assert await _drain(late) == [_transformer(1)]
 
 
-async def test_first_receiver_after_stream_ended() -> None:
+@pytest.mark.parametrize("include_events", [True, False])
+def test_stream_starts_with_first_receiver(include_events: bool) -> None:
+    """Start the stream once, with the first receiver, which gets everything."""
+    go = asyncio.Event()
+    go.set()
+    attempts = mock.Mock(side_effect=_burst(go, 1))
+    # This also checks that no running event loop is needed
+    helper: streaming.GrpcStreamBroadcaster[int, str] = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=attempts, transform=_transformer
+    )
+    events: list[StreamEvent | str] = [StreamStarted()] if include_events else []
+
+    async def check() -> None:
+        await asyncio.sleep(0)
+        attempts.assert_not_called()
+        assert helper.is_running
+
+        first = helper.new_receiver(include_events=include_events)
+        second = helper.new_receiver(include_events=include_events)
+        assert await _drain(first) == events + [_transformer(0)]
+        assert await _drain(second) == events + [_transformer(0)]
+        await _finished(helper)
+        attempts.assert_called_once_with()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("include_events", [True, False])
+def test_first_receiver_needs_running_loop(
+    include_events: bool, recwarn: pytest.WarningsRecorder
+) -> None:
+    """A first receiver without a running loop fails without side effects."""
+    go = asyncio.Event()
+    go.set()
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=_burst(go, 1), transform=_transformer
+    )
+    recwarn.clear()
+
+    # pylint: disable=protected-access
+    with mock.patch.object(helper._data_channel, "new_receiver") as new_data_receiver:
+        # Keeping the exception also keeps alive any receiver created by the call
+        with pytest.raises(RuntimeError, match="no running event loop") as exc_info:
+            helper.new_receiver(include_events=include_events)
+        new_data_receiver.assert_not_called()
+    assert not helper._mixed_receivers
+    del exc_info
+    gc.collect()
+    assert not recwarn.list
+    assert helper.is_running
+
+    async def check() -> None:
+        events: list[StreamEvent | str] = [StreamStarted()] if include_events else []
+        receiver = helper.new_receiver(include_events=include_events)
+        assert await _drain(receiver) == events + [_transformer(0)]
+
+    asyncio.run(check())
+
+    # The loop is only needed to start the stream
+    helper.new_receiver(include_events=include_events)
+
+
+async def test_new_receivers_after_stream_ended() -> None:
     """Receivers created after the stream ends stop immediately."""
     go = asyncio.Event()
     helper = streaming.GrpcStreamBroadcaster(
         stream_name="test", stream_method=_burst(go, 1), transform=_transformer
     )
+    helper.new_receiver()
     go.set()
     await _finished(helper)
 
@@ -889,16 +1120,15 @@ def _overflow_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
 async def test_new_receiver_rejects_invalid_maxsize(
     maxsize: int, include_events: bool
 ) -> None:
-    """A buffer must hold at least one message."""
-    go = asyncio.Event()
-    helper = streaming.GrpcStreamBroadcaster(
-        stream_name="test", stream_method=_burst(go, 1), transform=_transformer
+    """A buffer must hold at least one message, and a rejected call starts nothing."""
+    stream_method = mock.Mock()
+    helper: streaming.GrpcStreamBroadcaster[int, str] = streaming.GrpcStreamBroadcaster(
+        stream_name="test", stream_method=stream_method, transform=_transformer
     )
-    async with AsyncExitStack() as stack:
-        stack.push_async_callback(helper.stop)
-        with pytest.raises(ValueError, match="maxsize must be at least 1"):
-            helper.new_receiver(maxsize=maxsize, include_events=include_events)
-        assert helper.is_running
+    with pytest.raises(ValueError, match="maxsize must be at least 1"):
+        helper.new_receiver(maxsize=maxsize, include_events=include_events)
+    await asyncio.sleep(0)
+    stream_method.assert_not_called()
 
 
 async def test_close_reports_drops_at_once(caplog: pytest.LogCaptureFixture) -> None:
