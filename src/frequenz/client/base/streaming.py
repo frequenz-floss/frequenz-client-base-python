@@ -510,14 +510,14 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
     async def stop(self) -> None:
         """Stop the streaming helper."""
         _logger.info("%s: stopping the stream", self._stream_name)
-        if self._task.done():
-            return
-        self._task.cancel()
         try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
-        await self._end_stream()
+            if not self._task.done():
+                self._task.cancel()
+                await asyncio.wait({self._task})
+        finally:
+            # `_run()` can't do this if the task was cancelled before it started.
+            if self._task.done():
+                await self._end_stream()
 
     def _send_data(self, message: OutputT) -> None:
         """Send a data message to the receivers that include events."""
@@ -539,6 +539,15 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
 
     async def _run(self) -> None:
         """Run the streaming helper."""
+        try:
+            await self._stream_until_done()
+        except Exception:  # pylint: disable=broad-exception-caught
+            _logger.exception("%s: unexpected error while streaming", self._stream_name)
+        finally:
+            await self._end_stream()
+
+    async def _stream_until_done(self) -> None:
+        """Stream messages and retry until the stream ends or gives up."""
         data_sender = self._data_channel.new_sender()
 
         while True:
@@ -570,7 +579,6 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
                 _logger.info(
                     "%s: connection closed, stream exhausted", self._stream_name
                 )
-                await self._end_stream()
                 break
 
             interval = self._retry_strategy.next_interval()
@@ -597,7 +605,6 @@ class GrpcStreamBroadcaster(Generic[InputT, OutputT]):
             if interval is None or delay is None:
                 if error is not None:
                     self._send_event(StreamFatalError(error))
-                await self._end_stream()
                 break
             _logger.warning(
                 "%s: connection ended, retrying %s in %0.3f seconds. %s.",

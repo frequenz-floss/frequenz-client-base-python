@@ -18,3 +18,5 @@
 ## Bug Fixes
 
 <!-- Here goes notable bug fixes that are worth a special mention or explanation -->
+
+- `GrpcStreamBroadcaster` receivers now drain queued messages and stop when closing the gRPC channel cancels the stream or an unexpected exception ends it. Unexpected exceptions are logged with a traceback.
