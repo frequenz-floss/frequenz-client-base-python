@@ -19,3 +19,5 @@
 ## Bug Fixes
 
 <!-- Here goes notable bug fixes that are worth a special mention or explanation -->
+
+- `GrpcStreamBroadcaster` receivers now return their queued messages and then stop if an unexpected error ends the stream, for example if the client is not connected. Before, they waited forever. The error is logged with a traceback. Receivers also stop when the gRPC channel is closed, for example by `disconnect()`, but only with `grpcio` v1.83.0 or newer. With older versions, call `stop()` on the broadcaster before disconnecting.
