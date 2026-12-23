@@ -3,6 +3,7 @@
 
 """Tests for the BaseApiClient class."""
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from unittest import mock
@@ -18,10 +19,6 @@ from frequenz.client.base.client import (
     call_stub_method,
 )
 from frequenz.client.base.exception import ClientNotConnected, UnknownError
-
-
-def _auto_connect_name(auto_connect: bool) -> str:
-    return f"{auto_connect=}"
 
 
 def _assert_is_disconnected(client: BaseApiClient[StubT]) -> None:
@@ -55,7 +52,6 @@ _DEFAULT_SERVER_URL = "grpc://localhost"
 def create_client_with_mocks(  # pylint: disable=too-many-arguments
     mocker: pytest_mock.MockFixture,
     *,
-    auto_connect: bool = True,
     server_url: str = _DEFAULT_SERVER_URL,
     channel_defaults: ChannelOptions | None = None,
     auth_key: str | None = None,
@@ -74,7 +70,6 @@ def create_client_with_mocks(  # pylint: disable=too-many-arguments
     client = BaseApiClient(
         server_url=server_url,
         create_stub=mock_create_stub,
-        connect=auto_connect,
         auth_key=auth_key,
         sign_secret=sign_secret,
         **kwargs,
@@ -87,140 +82,131 @@ def create_client_with_mocks(  # pylint: disable=too-many-arguments
     )
 
 
-@pytest.mark.parametrize("auto_connect", [True, False], ids=_auto_connect_name)
-def test_base_api_client_init(
-    auto_connect: bool,
-    mocker: pytest_mock.MockFixture,
-) -> None:
-    """Test initializing the BaseApiClient."""
-    client, mocks = create_client_with_mocks(mocker, auto_connect=auto_connect)
+def test_init_does_not_connect(mocker: pytest_mock.MockFixture) -> None:
+    """Don't create a channel until connecting."""
+    client, mocks = create_client_with_mocks(mocker)
     assert client.server_url == _DEFAULT_SERVER_URL
-    if auto_connect:
-        mocks.parse_grpc_uri.assert_called_once_with(
-            client.server_url,
-            [],
-            defaults=ChannelOptions(),
-        )
-        assert client.channel is mocks.channel
-        assert client._stub is mocks.stub  # pylint: disable=protected-access
-        assert client.is_connected
-        mocks.create_stub.assert_called_once_with(mocks.channel)
-    else:
-        _assert_is_disconnected(client)
-        mocks.parse_grpc_uri.assert_not_called()
-        mocks.create_stub.assert_not_called()
+    _assert_is_disconnected(client)
+    mocks.parse_grpc_uri.assert_not_called()
+    mocks.create_stub.assert_not_called()
 
 
-def test_base_api_client_init_with_channel_defaults(
-    mocker: pytest_mock.MockFixture,
-) -> None:
-    """Test initializing the BaseApiClient with channel defaults."""
+def test_connect(mocker: pytest_mock.MockFixture) -> None:
+    """Connect once with the settings passed to the constructor."""
     channel_defaults = ChannelOptions(ssl=SslOptions(enabled=False))
     client, mocks = create_client_with_mocks(mocker, channel_defaults=channel_defaults)
-    assert client.server_url == _DEFAULT_SERVER_URL
+
+    client.connect()
+    # Connecting again should be a no-op.
+    client.connect()
+
     mocks.parse_grpc_uri.assert_called_once_with(
-        client.server_url,
-        [],
-        defaults=channel_defaults,
+        _DEFAULT_SERVER_URL, [], defaults=channel_defaults
     )
-    assert client.channel is mocks.channel
-    assert client._stub is mocks.stub  # pylint: disable=protected-access
-    assert client.is_connected
     mocks.create_stub.assert_called_once_with(mocks.channel)
-
-
-@pytest.mark.parametrize(
-    "new_server_url", [None, _DEFAULT_SERVER_URL, "grpc://localhost:50051"]
-)
-@pytest.mark.parametrize("auto_connect", [True, False], ids=_auto_connect_name)
-def test_base_api_client_connect(
-    new_server_url: str | None,
-    auto_connect: bool,
-    mocker: pytest_mock.MockFixture,
-) -> None:
-    """Test connecting the BaseApiClient."""
-    client, mocks = create_client_with_mocks(mocker, auto_connect=auto_connect)
-    # We want to check only what happens when we call connect, so we reset the mocks
-    # that were called during initialization
-    mocks.parse_grpc_uri.reset_mock()
-    mocks.create_stub.reset_mock()
-
-    client.connect(new_server_url)
-
     assert client.channel is mocks.channel
     assert client._stub is mocks.stub  # pylint: disable=protected-access
     assert client.is_connected
 
-    same_url = new_server_url is None or new_server_url == _DEFAULT_SERVER_URL
 
-    if same_url:
-        assert client.server_url == _DEFAULT_SERVER_URL
-    else:
-        assert client.server_url == new_server_url
-
-    # If we were previously connected and the URL didn't change, the client should not
-    # reconnect
-    if auto_connect and same_url:
-        mocks.parse_grpc_uri.assert_not_called()
-        mocks.create_stub.assert_not_called()
-    else:
-        mocks.parse_grpc_uri.assert_called_once_with(
-            client.server_url,
-            [],
-            defaults=ChannelOptions(),
-        )
-        mocks.create_stub.assert_called_once_with(mocks.channel)
-
-
-async def test_base_api_client_disconnect(mocker: pytest_mock.MockFixture) -> None:
-    """Test disconnecting the BaseApiClient."""
-    client, mocks = create_client_with_mocks(mocker, auto_connect=True)
+async def test_disconnect(mocker: pytest_mock.MockFixture) -> None:
+    """Close the channel once."""
+    client, mocks = create_client_with_mocks(mocker)
+    client.connect()
 
     await client.disconnect()
-
     # A second disconnect should be a no-op.
     await client.disconnect()
+
     mocks.channel.close.assert_awaited_once_with(grace=None)
     assert client.server_url == _DEFAULT_SERVER_URL
     _assert_is_disconnected(client)
 
 
-@pytest.mark.parametrize("auto_connect", [True, False], ids=_auto_connect_name)
-async def test_base_api_client_async_context_manager(
-    auto_connect: bool,
-    mocker: pytest_mock.MockFixture,
-) -> None:
-    """Test using the BaseApiClient as an async context manager."""
-    client, mocks = create_client_with_mocks(mocker, auto_connect=auto_connect)
-    # We want to check only what happens when we enter the context manager, so we reset
-    # the mocks that were called during initialization
-    mocks.parse_grpc_uri.reset_mock()
-    mocks.create_stub.reset_mock()
+async def test_context_manager(mocker: pytest_mock.MockFixture) -> None:
+    """Connect when entering the context manager and disconnect when leaving it."""
+    client, mocks = create_client_with_mocks(mocker)
 
-    async with client:
-        assert client.channel is mocks.channel
-        assert client._stub is mocks.stub  # pylint: disable=protected-access
+    async with client as entered:
+        assert entered is client
         assert client.is_connected
         mocks.channel.close.assert_not_awaited()
-        # If we were previously connected, the client should not reconnect when entering
-        # the context manager
-        if auto_connect:
-            mocks.parse_grpc_uri.assert_not_called()
-            mocks.create_stub.assert_not_called()
-        else:
-            mocks.parse_grpc_uri.assert_called_once_with(
-                client.server_url,
-                [],
-                defaults=ChannelOptions(),
-            )
-            mocks.create_stub.assert_called_once_with(mocks.channel)
 
+    mocks.parse_grpc_uri.assert_called_once()
     mocks.channel.close.assert_awaited_once_with(grace=None)
-    assert client.server_url == _DEFAULT_SERVER_URL
     _assert_is_disconnected(client)
 
 
-async def test_disconnect_override(mocker: pytest_mock.MockFixture) -> None:
+@pytest.mark.parametrize("connect_first", [True, False])
+@pytest.mark.parametrize("use_context_manager", [True, False])
+async def test_reconnect_is_rejected(
+    connect_first: bool, use_context_manager: bool, mocker: pytest_mock.MockFixture
+) -> None:
+    """Don't allow connecting after a disconnection, even if it never connected."""
+    client, mocks = create_client_with_mocks(mocker)
+    if connect_first:
+        client.connect()
+    await client.disconnect()
+    mocks.parse_grpc_uri.reset_mock()
+
+    with pytest.raises(RuntimeError, match="create a new one instead"):
+        if use_context_manager:
+            async with client:
+                pass
+        else:
+            client.connect()
+
+    mocks.parse_grpc_uri.assert_not_called()
+    _assert_is_disconnected(client)
+
+
+async def test_connect_retries_after_stub_failure(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Reuse the channel when connecting again after failing to create the stub."""
+    client, mocks = create_client_with_mocks(mocker)
+    mocks.create_stub.side_effect = [ValueError("no stub"), mocks.stub]
+
+    with pytest.raises(ValueError, match="no stub"):
+        client.connect()
+    _assert_is_disconnected(client)
+
+    client.connect()
+    assert client.is_connected
+    assert client.channel is mocks.channel
+    mocks.parse_grpc_uri.assert_called_once()
+
+    await client.disconnect()
+    mocks.channel.close.assert_awaited_once_with(grace=None)
+
+
+@pytest.mark.parametrize("error", [ValueError("no stub"), asyncio.CancelledError()])
+@pytest.mark.parametrize("use_context_manager", [True, False])
+async def test_channel_is_closed_after_stub_failure(
+    use_context_manager: bool, error: BaseException, mocker: pytest_mock.MockFixture
+) -> None:
+    """Don't leave the channel open if the stub was never created."""
+    client, mocks = create_client_with_mocks(mocker)
+    mocks.create_stub.side_effect = error
+
+    with pytest.raises(type(error)) as exc_info:
+        if use_context_manager:
+            async with client:
+                pass
+        else:
+            client.connect()
+    assert exc_info.value is error
+    if not use_context_manager:
+        await client.disconnect()
+
+    mocks.channel.close.assert_awaited_once_with(grace=None)
+    _assert_is_disconnected(client)
+
+
+@pytest.mark.parametrize("use_context_manager", [True, False])
+async def test_disconnect_override(
+    use_context_manager: bool, mocker: pytest_mock.MockFixture
+) -> None:
     """Run subclass cleanup for explicit disconnect and exceptional context exit."""
     calls: list[bool] = []
 
@@ -234,14 +220,56 @@ async def test_disconnect_override(mocker: pytest_mock.MockFixture) -> None:
     channel = mocker.patch("frequenz.client.base.client.parse_grpc_uri").return_value
     channel.close = mock.AsyncMock()
     client = Client(_DEFAULT_SERVER_URL, create_stub=lambda _: object())
-    client.connect()
-    await client.disconnect()
-    with pytest.raises(ValueError, match="body failed"):
-        async with client:
-            raise ValueError("body failed")
+    if use_context_manager:
+        with pytest.raises(ValueError, match="body failed"):
+            async with client:
+                raise ValueError("body failed")
+    else:
+        client.connect()
+        await client.disconnect()
 
-    assert calls == [True, True]
-    assert channel.close.await_count == 2
+    assert calls == [True]
+    channel.close.assert_awaited_once_with(grace=None)
+    _assert_is_disconnected(client)
+
+
+@pytest.mark.parametrize("cleanup_fails", [True, False])
+@pytest.mark.parametrize("stub_fails", [True, False])
+@pytest.mark.parametrize("error", [ValueError("failed"), asyncio.CancelledError()])
+async def test_disconnect_override_after_failed_connect(
+    error: BaseException,
+    stub_fails: bool,
+    cleanup_fails: bool,
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Close the channel if connecting fails, even if the subclass cleanup fails too."""
+    cleanup = mock.AsyncMock(side_effect=OSError("cleanup") if cleanup_fails else None)
+
+    class Client(BaseApiClient[object]):
+        """Override `disconnect()` as recommended in its documentation."""
+
+        def connect(self) -> None:
+            super().connect()
+            raise error
+
+        async def disconnect(self) -> None:
+            try:
+                await cleanup()
+            finally:
+                await super().disconnect()
+
+    channel = mocker.patch("frequenz.client.base.client.parse_grpc_uri").return_value
+    channel.close = mock.AsyncMock()
+    create_stub = mock.MagicMock(side_effect=error if stub_fails else None)
+    client = Client(_DEFAULT_SERVER_URL, create_stub=create_stub)
+
+    with pytest.raises(OSError if cleanup_fails else type(error)) as exc_info:
+        async with client:
+            pass
+
+    assert error in (exc_info.value, exc_info.value.__context__)
+    cleanup.assert_awaited_once_with()
+    channel.close.assert_awaited_once_with(grace=None)
     _assert_is_disconnected(client)
 
 
@@ -374,15 +402,15 @@ async def test_call_stub_method_success(
 
 
 async def test_create_interceptors(mocker: pytest_mock.MockFixture) -> None:
-    """Test that the client constructor creates the interceptors as expected."""
+    """Test that connecting creates the interceptors as expected."""
     url = "grpc://localhost:2355?keep_alive=0"
-    _, mocks = create_client_with_mocks(
+    client, mocks = create_client_with_mocks(
         mocker,
-        auto_connect=True,
         server_url=url,
         auth_key="hunter2",
         sign_secret="password1245",
     )
+    client.connect()
 
     mocks.parse_grpc_uri.assert_called_once_with(
         url, [mock.ANY, mock.ANY, mock.ANY, mock.ANY], defaults=ChannelOptions()

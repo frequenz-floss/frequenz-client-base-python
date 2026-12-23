@@ -115,19 +115,15 @@ class GreeterApiClient(BaseApiClient[helloworld_pb2_grpc.GreeterStub]):
     def __init__(
         self,
         server_url: str,
-        *,
-        connect: bool = True,
     ) -> None:
         """Create a new Greeter client.
 
         Args:
             server_url: The URL of the Greeter service.
-            connect: Whether to connect to the server immediately.
         """
         super().__init__(
             server_url,
             helloworld_pb2_grpc.GreeterStub,
-            connect=connect,
         )
 
     @property
@@ -222,6 +218,10 @@ The following client uses the `GrpcStreamBroadcaster` to automatically manage
 the stream and broadcast messages to multiple receivers. It also shows how to
 reuse the broadcaster for requests with the same `name`.
 
+The broadcaster only uses the stub in the background, so the caller doesn't get
+an error if the client is not connected. Methods that create receivers should
+check this first and raise `ClientNotConnected`, like `say_hello_stream()` does.
+
 > [!NOTE]
 > You'll need to install the `frequenz-channels` package to use the
 > `Receiver` class:
@@ -251,19 +251,15 @@ class StreamingGreeterApiClient(BaseApiClient[hsw_pb2_grpc.MultiGreeterStub]):
     def __init__(
         self,
         server_url: str,
-        *,
-        connect: bool = True,
     ) -> None:
         """Create a new StreamingGreeter client.
 
         Args:
             server_url: The URL of the Greeter service.
-            connect: Whether to connect to the server immediately.
         """
         super().__init__(
             server_url,
             hsw_pb2_grpc.MultiGreeterStub,
-            connect=connect,
         )
         self._stream_broadcasters: dict[
             str, GrpcStreamBroadcaster[hsw_pb2.HelloReply, str]
@@ -299,7 +295,14 @@ class StreamingGreeterApiClient(BaseApiClient[hsw_pb2_grpc.MultiGreeterStub]):
 
         Returns:
             A receiver that will receive the greeting messages.
+
+        Raises:
+            ClientNotConnected: If the client is not connected.
         """
+        if not self.is_connected:
+            raise ClientNotConnected(
+                server_url=self.server_url, operation="say_hello_stream"
+            )
         broadcaster = self._stream_broadcasters.get(name)
         if broadcaster is None:
             client_id = hex(id(self))[2:]
@@ -404,20 +407,17 @@ class GreeterApiClient(BaseApiClient[helloworld_pb2_grpc.GreeterStub]):
         *,
         auth_key: str | None = None,
         sign_secret: str | None = None,
-        connect: bool = True,
     ) -> None:
         """Create a new Greeter client.
 
         Args:
             server_url: The URL of the Greeter service.
-            connect: Whether to connect to the server immediately.
             auth_key: The authorization key to use for the client.
             sign_secret: The secret used to sign messages sent by the client.
         """
         super().__init__(
             server_url,
             helloworld_pb2_grpc.GreeterStub,
-            connect=connect,
             auth_key=auth_key,
             sign_secret=sign_secret,
         )

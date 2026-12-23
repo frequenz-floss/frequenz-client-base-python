@@ -6,7 +6,6 @@
 import abc
 import inspect
 from collections.abc import Awaitable, Callable
-from types import EllipsisType
 from typing import Any, Generic, Self, TypeVar, overload
 
 from grpc.aio import (
@@ -30,12 +29,20 @@ StubT = TypeVar("StubT")
 """The type of the gRPC stub."""
 
 
+# pylint: disable-next=too-many-instance-attributes
 class BaseApiClient(abc.ABC, Generic[StubT]):
     """A base class for API clients.
 
     This class provides a common interface for API clients that communicate with a API
     server. It is designed to be subclassed by specific API clients that provide a more
     specific interface.
+
+    A client connects when entering an `async with` block and disconnects when leaving
+    it. If `async with` is not a good fit, call
+    [`connect()`][frequenz.client.base.client.BaseApiClient.connect] inside a `try` block
+    and [`disconnect()`][frequenz.client.base.client.BaseApiClient.disconnect] in its
+    `finally` block. A client can't be connected again after it was disconnected, create
+    a new one instead.
 
     Note:
         It is recommended to add a `stub` property to the subclass that returns the gRPC
@@ -106,11 +113,10 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
                     self,
                     server_url: str,
                     *,
-                    connect: bool = True,
                     channel_defaults: ChannelOptions = DEFAULT_CHANNEL_OPTIONS,
                     ) -> None:
                 super().__init__(
-                    server_url, ExampleStub, connect=connect, channel_defaults=channel_defaults
+                    server_url, ExampleStub, channel_defaults=channel_defaults
                 )
                 self._broadcaster = GrpcStreamBroadcaster(
                     "stream",
@@ -140,19 +146,25 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
                 )
 
             def example_stream(self) -> Receiver[ExampleResponseWrapper]:
+                # The broadcaster only uses the stub in the background, so without this
+                # check the caller wouldn't get the error.
+                if not self.is_connected:
+                    raise ClientNotConnected(
+                        server_url=self.server_url, operation="example_stream"
+                    )
                 return self._broadcaster.new_receiver()
 
 
         async def main():
-            client = MyApiClient("grpc://localhost")
-            response = await client.example_method(42, "hello")
-            print(response.transformed_value)
-            count = 0
-            async for response in client.example_stream():
+            async with MyApiClient("grpc://localhost:50051") as client:
+                response = await client.example_method(42, "hello")
                 print(response.transformed_value)
-                count += 1
-                if count >= 5:
-                    break
+                count = 0
+                async for response in client.example_stream():
+                    print(response.transformed_value)
+                    count += 1
+                    if count >= 5:
+                        break
         ```
 
         Note:
@@ -161,6 +173,8 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
                 is more complex, you will probably need to have some kind of map from
                 a key based on the stream method request parameters to broadcaster
                 instances.
+            * Methods that create receivers should always check first that the client is
+                connected, before looking up or creating the broadcaster.
     """
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -168,20 +182,15 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         server_url: str,
         create_stub: Callable[[Channel], StubT],
         *,
-        connect: bool = True,
         channel_defaults: ChannelOptions = ChannelOptions(),
         auth_key: str | None = None,
         sign_secret: str | None = None,
     ) -> None:
-        """Create an instance and connect to the server.
+        """Create an instance, without connecting to the server.
 
         Args:
             server_url: The URL of the server to connect to.
             create_stub: A function that creates a stub from a channel.
-            connect: Whether to connect to the server as soon as a client instance is
-                created. If `False`, the client will not connect to the server until
-                [connect()][frequenz.client.base.client.BaseApiClient.connect] is
-                called.
             channel_defaults: The default options for the gRPC channel to create using
                 the server URL.
             auth_key: The API key to use when connecting to the service.
@@ -195,10 +204,7 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         self._sign_secret = sign_secret
         self._channel: Channel | None = None
         self._stub: StubT | None = None
-        if connect:
-            self.connect(
-                server_url=self._server_url, auth_key=auth_key, sign_secret=sign_secret
-            )
+        self._was_disconnected: bool = False
 
     @property
     def server_url(self) -> str:
@@ -217,7 +223,8 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         Raises:
             ClientNotConnected: If the client is not connected to the server.
         """
-        if self._channel is None:
+        # If creating the stub failed, there is a channel but the client isn't connected
+        if self._channel is None or not self.is_connected:
             raise ClientNotConnected(server_url=self.server_url, operation="channel")
         return self._channel
 
@@ -229,40 +236,29 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
     @property
     def is_connected(self) -> bool:
         """Whether the client is connected to the server."""
-        return self._channel is not None
+        return self._channel is not None and self._stub is not None
 
-    def connect(
-        self,
-        server_url: str | None = None,
-        *,
-        auth_key: str | None | EllipsisType = ...,
-        sign_secret: str | None | EllipsisType = ...,
-    ) -> None:
-        """Connect to the server, possibly using a new URL.
+    # We need the `noqa: DOC503` because `pydoclint` only sees exceptions raised
+    # directly in the body, and the `ValueError` comes from `parse_grpc_uri()`.
+    def connect(self) -> None:  # noqa: DOC503
+        """Connect to the server.
 
-        If the client is already connected and the URL is the same as the previous URL,
-        this method does nothing. If you want to force a reconnection, you can call
-        [disconnect()][frequenz.client.base.client.BaseApiClient.disconnect] first.
+        If the client is already connected, this method does nothing.
 
-        Args:
-            server_url: The URL of the server to connect to. If not provided, the
-                previously used URL is used.
-            auth_key: The API key to use when connecting to the service. If an Ellipsis
-                is provided, the previously used auth_key is used.
-            sign_secret: The secret to use when creating message HMAC. If an Ellipsis is
-                provided,
+        Prefer using the client with `async with`, which also disconnects it. Otherwise
+        call [`disconnect()`][frequenz.client.base.client.BaseApiClient.disconnect] even
+        if this method fails, because the channel might be open already.
+
+        Raises:
+            RuntimeError: If the client was already disconnected.
+            ValueError: If the server URL cannot be used to create a channel.
         """
-        reconnect = False
-        if server_url is not None and server_url != self._server_url:  # URL changed
-            self._server_url = server_url
-            reconnect = True
-        if auth_key is not ... and auth_key != self._auth_key:
-            self._auth_key = auth_key
-            reconnect = True
-        if sign_secret is not ... and sign_secret != self._sign_secret:
-            self._sign_secret = sign_secret
-            reconnect = True
-        if self.is_connected and not reconnect:  # Desired connection already exists
+        if self._was_disconnected:
+            raise RuntimeError(
+                f"This {type(self).__name__} was already disconnected and can't be "
+                "connected again, create a new one instead."
+            )
+        if self.is_connected:
             return
 
         interceptors: list[ClientInterceptor] = []
@@ -277,22 +273,41 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
                 SigningInterceptorUnaryStream(self._sign_secret),  # type: ignore [list-item]
             ]
 
-        self._channel = parse_grpc_uri(
-            self._server_url,
-            interceptors,
-            defaults=self._channel_defaults,
-        )
+        # Store the channel before creating the stub, so `disconnect()` can close it even
+        # if creating the stub fails. In that case, connecting again reuses the channel.
+        if self._channel is None:
+            self._channel = parse_grpc_uri(
+                self._server_url,
+                interceptors,
+                defaults=self._channel_defaults,
+            )
         self._stub = self._create_stub(self._channel)
 
     async def disconnect(self) -> None:
         """Disconnect from the server.
 
-        If the client is not connected, this method does nothing.
+        The client can't be connected again after calling this method, even if it was
+        never connected. If the client was already disconnected, this method does
+        nothing.
 
         Override this method to release resources on explicit disconnect and on
-        `async with` exit. Make sure it is safe to call the override more than
-        once.
+        `async with` exit. The override can be called more than once, and also when the
+        client isn't connected, for example after `connect()` failed. It must always call
+        `super().disconnect()`, even if its own cleanup fails:
+
+        ```python
+        class MyApiClient(BaseApiClient[object]):
+            async def disconnect(self) -> None:
+                try:
+                    await self._stop_streams()
+                finally:
+                    await super().disconnect()
+
+            async def _stop_streams(self) -> None:
+                ...
+        ```
         """
+        self._was_disconnected = True
         if self._channel is None:
             return
         await self._channel.close(grace=None)
@@ -301,7 +316,13 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
 
     async def __aenter__(self) -> Self:
         """Enter a context manager."""
-        self.connect()
+        try:
+            self.connect()
+        except BaseException:
+            # `__aexit__()` is not called if entering the context manager fails, not even
+            # for exceptions like `CancelledError`
+            await self.disconnect()
+            raise
         return self
 
     async def __aexit__(
