@@ -448,13 +448,17 @@ async def test_messages_on_retry(
     # provide a __eq__ method).
     error = make_error()
 
+    attempts = mock.Mock(
+        side_effect=[
+            _ErroringAsyncIter(error, receiver_ready_event, num_successes=count)
+            for count in (0, 2, 2, 0, 0)
+        ]
+    )
     helper = streaming.GrpcStreamBroadcaster(
         stream_name="test_helper",
-        stream_method=lambda: _ErroringAsyncIter(
-            error, receiver_ready_event, num_successes=2
-        ),
+        stream_method=attempts,
         transform=_transformer,
-        retry_strategy=retry.LinearBackoff(limit=1, interval=0.0, jitter=0.0),
+        retry_strategy=retry.LinearBackoff(limit=2, interval=0.0, jitter=0.0),
         retry_on_exhausted_stream=True,
     )
 
@@ -465,16 +469,19 @@ async def test_messages_on_retry(
 
         receiver = helper.new_receiver(include_events=include_events)
         receiver_ready_event.set()
-        items, events = await _split_message(receiver)
+        async with asyncio.timeout(1):
+            items, events = await _split_message(receiver)
 
-    assert items == [
-        "transformed_0",
-        "transformed_1",
-        "transformed_0",
-        "transformed_1",
-    ]
+    assert attempts.call_count == 5
+    assert items == ["transformed_0", "transformed_1"] * 2
     if include_events:
         assert events == [
+            StreamStarted(),
+            StreamRetrying(timedelta(seconds=0.0), error),
+            StreamStarted(),
+            StreamRetrying(timedelta(seconds=0.0), error),
+            StreamStarted(),
+            StreamRetrying(timedelta(seconds=0.0), error),
             StreamStarted(),
             StreamRetrying(timedelta(seconds=0.0), error),
             StreamStarted(),
@@ -482,6 +489,39 @@ async def test_messages_on_retry(
         ]
     else:
         assert events == []
+
+
+@pytest.mark.parametrize("num_messages", [0, 3])
+async def test_reset_on_first_message(num_messages: int) -> None:
+    """Reset only on an attempt's first message, before transforming it."""
+    go = asyncio.Event()
+    strategy = mock.Mock(spec=retry.Strategy)
+    strategy.copy.return_value = strategy
+    strategy.next_interval.return_value = None
+    transform = mock.Mock(side_effect=ValueError("Invalid message"))
+    calls = mock.Mock()
+    calls.attach_mock(strategy.reset, "reset")
+    calls.attach_mock(transform, "transform")
+    calls.attach_mock(strategy.next_interval, "next_interval")
+    helper = streaming.GrpcStreamBroadcaster(
+        stream_name="test_helper",
+        stream_method=_burst(go, num_messages),
+        transform=transform,
+        retry_strategy=strategy,
+        retry_on_exhausted_stream=True,
+    )
+    receiver = helper.new_receiver()
+    go.set()
+    try:
+        await _finished(helper)
+    finally:
+        await helper.stop()
+
+    expected = [mock.call.reset()] if num_messages else []
+    expected.extend(mock.call.transform(i) for i in range(num_messages))
+    expected.append(mock.call.next_interval())
+    assert calls.mock_calls == expected
+    assert await _drain(receiver) == []
 
 
 def _burst(
@@ -655,11 +695,14 @@ async def test_order_across_retries() -> None:
     """Data and events are received in send order across retries."""
     error = make_error()
     go = asyncio.Event()
+    strategy = mock.Mock(spec=retry.Strategy)
+    strategy.copy.return_value = strategy
+    strategy.next_interval.side_effect = [0, None]
     helper = streaming.GrpcStreamBroadcaster(
         stream_name="test",
         stream_method=_burst(go, 2, error),
         transform=_transformer,
-        retry_strategy=retry.LinearBackoff(limit=1, interval=0.0, jitter=0.0),
+        retry_strategy=strategy,
     )
     rx = helper.new_receiver(include_events=True)
     go.set()
@@ -807,11 +850,14 @@ async def test_event_overflow_keeps_data(caplog: pytest.LogCaptureFixture) -> No
     caplog.set_level(logging.INFO, logger="frequenz.client.base.streaming")
     error = make_error()
     go = asyncio.Event()
+    strategy = mock.Mock(spec=retry.Strategy)
+    strategy.copy.return_value = strategy
+    strategy.next_interval.side_effect = [0, 0, None]
     helper = streaming.GrpcStreamBroadcaster(
         stream_name="test",
         stream_method=_burst(go, 1, error),
         transform=_transformer,
-        retry_strategy=retry.LinearBackoff(limit=2, interval=0.0, jitter=0.0),
+        retry_strategy=strategy,
     )
     rx = helper.new_receiver(include_events=True, maxsize=3)
     go.set()

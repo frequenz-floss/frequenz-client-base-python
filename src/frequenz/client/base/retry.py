@@ -56,7 +56,8 @@ class Strategy(ABC):
     def reset(self) -> None:
         """Reset the retry counter.
 
-        To be called as soon as a connection is successful.
+        Call this when retrying worked, so the next failure starts again with the
+        initial interval and the full retry limit.
         """
         self._count = 0
 
