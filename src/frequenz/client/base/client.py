@@ -5,6 +5,8 @@
 
 import abc
 import inspect
+import sys
+import warnings
 from collections.abc import Awaitable, Callable
 from types import EllipsisType
 from typing import Any, Generic, Self, TypeVar, overload
@@ -14,6 +16,7 @@ from grpc.aio import (
     Channel,
     ClientInterceptor,
 )
+from typing_extensions import deprecated, sentinel
 
 from .authentication import (
     AuthenticationInterceptorUnaryStream,
@@ -30,6 +33,35 @@ StubT = TypeVar("StubT")
 """The type of the gRPC stub."""
 
 
+def _describe_class(cls: type[Any]) -> str:
+    """Return the fully qualified name of a class and the file that defines it."""
+    name = f"{cls.__module__}.{cls.__qualname__}"
+    file = getattr(sys.modules.get(cls.__module__), "__file__", None)
+    return f"{name} ({file})" if file else name
+
+
+def _find_creation_place(instance: object) -> str:
+    """Return the file and line creating an instance, when called from `__init__()`."""
+    frame = inspect.currentframe()
+    frame = frame.f_back if frame else None
+    # Skip the constructors of the instance, which can call each other via `super()`.
+    # Don't read the local variables of any other function, because Python < 3.13 would
+    # then keep them alive until the function returns, even if they are deleted.
+    while (
+        frame
+        and frame.f_code.co_name in ("__init__", "__post_init__")
+        and frame.f_code.co_argcount
+        and frame.f_locals.get(frame.f_code.co_varnames[0]) is instance
+    ):
+        frame = frame.f_back
+    return f"{frame.f_code.co_filename}:{frame.f_lineno}" if frame else "unknown"
+
+
+_OMITTED = sentinel("_OMITTED")
+"""The default of deprecated arguments, to know if they were passed."""
+
+
+# pylint: disable-next=too-many-instance-attributes
 class BaseApiClient(abc.ABC, Generic[StubT]):
     """A base class for API clients.
 
@@ -61,7 +93,9 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
 
         ```python
         from collections.abc import AsyncIterable
+        from frequenz.client.base.channel import ChannelOptions
         from frequenz.client.base.client import BaseApiClient, call_stub_method
+        from frequenz.client.base.exception import ClientNotConnected
         from frequenz.client.base.streaming import GrpcStreamBroadcaster
         from frequenz.channels import Receiver
 
@@ -106,11 +140,10 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
                     self,
                     server_url: str,
                     *,
-                    connect: bool = True,
                     channel_defaults: ChannelOptions = DEFAULT_CHANNEL_OPTIONS,
                     ) -> None:
                 super().__init__(
-                    server_url, ExampleStub, connect=connect, channel_defaults=channel_defaults
+                    server_url, ExampleStub, channel_defaults=channel_defaults
                 )
                 self._broadcaster = GrpcStreamBroadcaster(
                     "stream",
@@ -144,15 +177,15 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
 
 
         async def main():
-            client = MyApiClient("grpc://localhost")
-            response = await client.example_method(42, "hello")
-            print(response.transformed_value)
-            count = 0
-            async for response in client.example_stream():
+            async with MyApiClient("grpc://localhost:50051") as client:
+                response = await client.example_method(42, "hello")
                 print(response.transformed_value)
-                count += 1
-                if count >= 5:
-                    break
+                count = 0
+                async for response in client.example_stream():
+                    print(response.transformed_value)
+                    count += 1
+                    if count >= 5:
+                        break
         ```
 
         Note:
@@ -163,25 +196,57 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
                 instances.
     """
 
+    @overload
+    def __init__(  # noqa: D107
+        self,
+        server_url: str,
+        create_stub: Callable[[Channel], StubT],
+        *,
+        channel_defaults: ChannelOptions = ChannelOptions(),
+        auth_key: str | None = None,
+        sign_secret: str | None = None,
+    ) -> None: ...
+
+    @overload
+    @deprecated(
+        "The argument connect in frequenz.client.base.client.BaseApiClient is "
+        "deprecated. Omit it, create the client in a running event loop, and use "
+        "async with (or connect() if async with is not a good fit)."
+    )
+    def __init__(  # noqa: D107  # pylint: disable=too-many-arguments
+        self,
+        server_url: str,
+        create_stub: Callable[[Channel], StubT],
+        *,
+        connect: bool = ...,
+        channel_defaults: ChannelOptions = ChannelOptions(),
+        auth_key: str | None = None,
+        sign_secret: str | None = None,
+    ) -> None: ...
+
     def __init__(  # pylint: disable=too-many-arguments
         self,
         server_url: str,
         create_stub: Callable[[Channel], StubT],
         *,
-        connect: bool = True,
+        connect: bool | _OMITTED = _OMITTED,
         channel_defaults: ChannelOptions = ChannelOptions(),
         auth_key: str | None = None,
         sign_secret: str | None = None,
     ) -> None:
         """Create an instance and connect to the server.
 
+        Deprecated:
+            The `connect` argument is deprecated since v0.11.7, and so is relying on
+            the constructor to connect. Omit the argument, and use `async with`
+            before using the client. If `async with` is not a good fit, call
+            [`connect()`][frequenz.client.base.client.BaseApiClient.connect] instead.
+
         Args:
             server_url: The URL of the server to connect to.
             create_stub: A function that creates a stub from a channel.
             connect: Whether to connect to the server as soon as a client instance is
-                created. If `False`, the client will not connect to the server until
-                [connect()][frequenz.client.base.client.BaseApiClient.connect] is
-                called.
+                created. It does so if omitted.
             channel_defaults: The default options for the gRPC channel to create using
                 the server URL.
             auth_key: The API key to use when connecting to the service.
@@ -194,11 +259,49 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         self._auth_key = auth_key
         self._sign_secret = sign_secret
         self._channel: Channel | None = None
-        self._stub: StubT | None = None
+        self._stub = None
+        self._was_disconnected: bool = False
+        self._is_initializing: bool = True
+        """Whether the constructor is running, as it passes settings to `connect()`."""
+
+        self._is_implicitly_connected: bool = False
+        """Whether only the constructor connected this client so far."""
+
+        self._creation_place: str = ""
+        """Where this client was created, to mention it when warning."""
+
+        if connect is _OMITTED:
+            connect = True
+        else:
+            warnings.warn(
+                "The argument connect in frequenz.client.base.client.BaseApiClient is "
+                "deprecated. Omit it, create the client in a running event loop, and use "
+                "async with (or connect() if async with is not a good fit).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if connect:
+            # Subclasses might override `connect()` and use these arguments
             self.connect(
                 server_url=self._server_url, auth_key=auth_key, sign_secret=sign_secret
             )
+            self._is_implicitly_connected = True
+            self._creation_place = _find_creation_place(self)
+        self._is_initializing = False
+
+    # Most subclasses read this attribute to implement their `stub` property, so this is
+    # the only way to notice that a client is being used without calling `connect()`.
+    @property
+    def _stub(self) -> StubT | None:
+        """The stub, or `None` if the client is not connected."""
+        self._warn_if_implicitly_connected()
+        # Keep the value where it was before this was a property, so patching works
+        stub: StubT | None = self.__dict__["_stub"]
+        return stub
+
+    @_stub.setter
+    def _stub(self, stub: StubT | None) -> None:
+        self.__dict__["_stub"] = stub
 
     @property
     def server_url(self) -> str:
@@ -219,6 +322,7 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         """
         if self._channel is None:
             raise ClientNotConnected(server_url=self.server_url, operation="channel")
+        self._warn_if_implicitly_connected()
         return self._channel
 
     @property
@@ -231,18 +335,39 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         """Whether the client is connected to the server."""
         return self._channel is not None
 
+    @overload
+    def connect(self) -> None: ...
+
+    @overload
+    @deprecated(
+        "Passing settings to frequenz.client.base.client.BaseApiClient.connect is "
+        "deprecated. Pass them to the constructor instead."
+    )
     def connect(
         self,
         server_url: str | None = None,
         *,
         auth_key: str | None | EllipsisType = ...,
         sign_secret: str | None | EllipsisType = ...,
-    ) -> None:
-        """Connect to the server, possibly using a new URL.
+    ) -> None: ...
 
-        If the client is already connected and the URL is the same as the previous URL,
-        this method does nothing. If you want to force a reconnection, you can call
-        [disconnect()][frequenz.client.base.client.BaseApiClient.disconnect] first.
+    def connect(
+        self,
+        server_url: str | None | _OMITTED = _OMITTED,
+        *,
+        auth_key: str | None | EllipsisType | _OMITTED = _OMITTED,
+        sign_secret: str | None | EllipsisType | _OMITTED = _OMITTED,
+    ) -> None:
+        """Connect to the server.
+
+        If the client is already connected, this method does nothing, unless a deprecated
+        argument changes the settings.
+
+        Deprecated:
+            All arguments are deprecated since v0.11.7. Pass the settings to the
+            constructor instead. Calling this method after
+            [`disconnect()`][frequenz.client.base.client.BaseApiClient.disconnect] is
+            deprecated too. Create a new client instead.
 
         Args:
             server_url: The URL of the server to connect to. If not provided, the
@@ -250,8 +375,28 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
             auth_key: The API key to use when connecting to the service. If an Ellipsis
                 is provided, the previously used auth_key is used.
             sign_secret: The secret to use when creating message HMAC. If an Ellipsis is
-                provided,
+                provided, the previously used sign_secret is used.
         """
+        has_arguments = any(
+            argument is not _OMITTED for argument in (server_url, auth_key, sign_secret)
+        )
+        if has_arguments and not self._is_initializing:
+            warnings.warn(
+                "Passing settings to frequenz.client.base.client.BaseApiClient.connect "
+                "is deprecated. Pass them to the constructor instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self._warn_if_reconnecting(stacklevel=3)
+        self._is_implicitly_connected = False
+
+        if server_url is _OMITTED:
+            server_url = None
+        if auth_key is _OMITTED:
+            auth_key = ...
+        if sign_secret is _OMITTED:
+            sign_secret = ...
+
         reconnect = False
         if server_url is not None and server_url != self._server_url:  # URL changed
             self._server_url = server_url
@@ -288,11 +433,33 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         """Disconnect from the server.
 
         If the client is not connected, this method does nothing.
+
+        Deprecated:
+            Relying on this method to call an overridden `__aexit__()` is deprecated
+            since v0.11.7. Override both methods and clean up in both, because in
+            v0.11.x `async with` doesn't call this method. The cleanup must be safe to
+            run twice.
         """
+        # Disconnect first, in case warnings are configured to raise an error
         await self.__aexit__(None, None, None)
+        for cls in type(self).__mro__:
+            if cls is BaseApiClient:
+                break
+            if "__aexit__" in vars(cls) and "disconnect" not in vars(cls):
+                warnings.warn(
+                    "Calling an overridden __aexit__() from the method disconnect() in "
+                    "frequenz.client.base.client.BaseApiClient is deprecated. "
+                    f"Override disconnect() in {_describe_class(cls)} too, and clean up "
+                    "in both methods. The cleanup must be safe to run twice.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                break
 
     async def __aenter__(self) -> Self:
         """Enter a context manager."""
+        self._warn_if_reconnecting(stacklevel=3)
+        self._is_implicitly_connected = False
         self.connect()
         return self
 
@@ -303,12 +470,44 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         _exc_tb: Any | None,
     ) -> bool | None:
         """Exit a context manager."""
+        self._was_disconnected = True
+        self._is_implicitly_connected = False
         if self._channel is None:
             return None
         result = await self._channel.__aexit__(_exc_type, _exc_val, _exc_tb)
         self._channel = None
         self._stub = None
         return result
+
+    def _warn_if_implicitly_connected(self) -> None:
+        """Warn once if this client is used without connecting it explicitly."""
+        if not self._is_implicitly_connected:
+            return
+        self._is_implicitly_connected = False
+        warnings.warn(
+            "The automatic connection in frequenz.client.base.client.BaseApiClient is "
+            "deprecated. Use async with (or connect() if async with is not a good fit) "
+            f"before using the {_describe_class(type(self))} created at "
+            f"{self._creation_place}.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+
+    def _warn_if_reconnecting(self, *, stacklevel: int) -> None:
+        """Warn if this client was already disconnected.
+
+        Args:
+            stacklevel: The stack level of the code that is reconnecting.
+        """
+        if not self._was_disconnected:
+            return
+        self._was_disconnected = False
+        warnings.warn(
+            "Reconnecting a disconnected frequenz.client.base.client.BaseApiClient is "
+            f"deprecated. Create a new {_describe_class(type(self))} instead.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
 
 
 StubOutT = TypeVar("StubOutT")
